@@ -134,11 +134,20 @@ def _coverage(executable: str, index: Path, prefix: Path) -> dict:
 
 
 def check_spec(
-    source: str, executable: str, output: str, before: str | None = None
+    source: str,
+    executable: str,
+    output: str,
+    before: str | None = None,
+    formal_evidence: str | None = None,
 ) -> dict:
     root = Path(source).resolve(strict=True)
     if before is not None and Path(before).resolve(strict=True) == root:
         raise ValueError("--before must name a distinct source snapshot")
+    evidence_path = (
+        Path(formal_evidence).resolve(strict=True)
+        if formal_evidence is not None
+        else None
+    )
     destination = Path(output).resolve()
     # Never replace a prior receipt, source directory, or generated index.
     destination.mkdir(parents=True, exist_ok=False)
@@ -367,6 +376,20 @@ def check_spec(
             "coverage_before": previous["agent_gate"]["coverage_bound"],
             "coverage_after": gate["coverage_bound"],
         }
+    if evidence_path is not None:
+        from .formal.ndf_evidence import validate_ndf_formal_evidence
+
+        evidence_payload = json.loads(evidence_path.read_text(encoding="utf-8"))
+        if not isinstance(evidence_payload, dict):
+            raise ValueError("formal evidence file must contain a JSON object")
+        formal_summary = validate_ndf_formal_evidence(
+            evidence_payload,
+            project=project,
+            known_verification_clauses=verification,
+        )
+        shutil.copyfile(evidence_path, destination / "formal-evidence.json")
+        report["semantic_validation"] = formal_summary["semantic_status"]
+        report["formal_evidence"] = formal_summary
     report.update(
         status="PASS",
         scope="NDF syntax, clause identity and Python definition binding; not behavioral conformance",
