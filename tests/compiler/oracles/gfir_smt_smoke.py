@@ -81,9 +81,16 @@ def main() -> None:
                 "held_payload": "q_slot1_data",
             }
             or data["nodes"][result]
-            != {"op": "add", "width": 8, "args": ["q_r", "i_x"]}
+            != {
+                "op": "add",
+                "width": 8,
+                "args": ["q_r", "i_x"],
+                "statically_known": True,
+            }
             or data["state_groups"] != {"slot*_data": ["slot0_data", "slot1_data"]}
             or data["payload_only_inputs"] != ["payload"]
+            or data["bit_slice_symmetric_inputs"] != ["payload"]
+            or len(data["subgraph_digest"]) != 64
         ):
             raise RuntimeError("graph lost snapshot, state groups, or payload metadata")
         answer = subprocess.check_output(
@@ -101,6 +108,14 @@ def main() -> None:
             raise RuntimeError(
                 "X initializer must fail without emitting a partial step"
             )
+        # Four-state mode admits X/Z constant4 patterns with exact v/k/z planes.
+        fs_step = subprocess.check_output([*emit, "--four-state"], text=True)
+        fs_data = json.loads(graph.read_text(encoding="utf-8"))
+        if (
+            not fs_data["four_state"]
+            or "(declare-fun q_r_k () (_ BitVec 8))" not in fs_step
+        ):
+            raise RuntimeError("four-state export missed v/k/z planes")
 
 
 if __name__ == "__main__":

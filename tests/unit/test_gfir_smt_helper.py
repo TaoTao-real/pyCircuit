@@ -31,25 +31,36 @@ import sys
 from pathlib import Path
 
 args = sys.argv[1:]
+four_state = "--four-state" in args
+modular = "--modular" in args
 design = Path(args[0]).read_text(encoding="utf-8")
-if "00000x11" in design:
+if "00000x11" in design and not four_state:
     sys.stderr.write("SMT does not abstract X/Z constants\\n")
     raise SystemExit(1)
-if len(args) == 3 and args[1] == "--graph":
-    Path(args[2]).write_text(
+if "--graph" in args:
+    gpath = Path(args[args.index("--graph") + 1])
+    gpath.write_text(
         json.dumps(
             {
+                "four_state": four_state,
+                "modular": modular,
+                "subgraph_digest": "a" * 64,
+                "cone_digests": {"state:r": "b" * 64},
+                "tables": {"ring": {"size": 32, "index_width": 5, "element_width": 8}},
+                "fifos": [],
                 "init": {"r": "00000011"},
                 "next": {"r": "v0"},
                 "outputs": {"old": "q_r"},
                 "state_groups": {"slot*_data": ["slot0_data", "slot1_data"]},
                 "payload_only_inputs": ["payload"],
+                "bit_slice_symmetric_inputs": ["payload"],
             }
         )
         + "\\n",
         encoding="utf-8",
     )
-sys.stdout.write("(set-logic QF_BV)\\n(declare-fun q_r () (_ BitVec 8))\\n")
+plane = "_k" if four_state else ""
+sys.stdout.write(f"(set-logic QF_ABV)\\n(declare-fun q_r{plane} () (_ BitVec 8))\\n")
 """,
     )
     monkeypatch.setenv("PYCIRCUIT_GFIR_SMT", str(helper))
@@ -59,10 +70,12 @@ sys.stdout.write("(set-logic QF_BV)\\n(declare-fun q_r () (_ BitVec 8))\\n")
     design.write_text("// known constant 00000011\n", encoding="utf-8")
     graph = tmp_path / "graph.json"
     smt = _native_verify.export_gfir_smt(design, graph_out=graph)
-    assert "(set-logic QF_BV)" in smt
+    assert "(set-logic QF_ABV)" in smt
     payload = json.loads(graph.read_text(encoding="utf-8"))
     assert payload["state_groups"] == {"slot*_data": ["slot0_data", "slot1_data"]}
     assert payload["payload_only_inputs"] == ["payload"]
+    assert payload["bit_slice_symmetric_inputs"] == ["payload"]
+    assert len(payload["subgraph_digest"]) == 64
 
     design.write_text("// unknown constant 00000x11\n", encoding="utf-8")
     with pytest.raises(
@@ -72,6 +85,14 @@ sys.stdout.write("(set-logic QF_BV)\\n(declare-fun q_r () (_ BitVec 8))\\n")
         _native_verify.export_gfir_smt(design, graph_out=graph)
     # Failed export must leave the prior sidecar graph intact.
     assert json.loads(graph.read_text(encoding="utf-8")) == payload
+
+    fs_smt = _native_verify.export_gfir_smt(
+        design, graph_out=graph, four_state=True, modular=True
+    )
+    assert "q_r_k" in fs_smt
+    fs_payload = json.loads(graph.read_text(encoding="utf-8"))
+    assert fs_payload["four_state"] is True
+    assert fs_payload["modular"] is True
 
 
 def test_native_helper_rejects_missing_gfir_smt_override(

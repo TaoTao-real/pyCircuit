@@ -1,5 +1,6 @@
-// One successful, reset-inactive transaction on known Bits. The initial
-// equations are independent of q so that the same output supports induction.
+// Structured GFIR symbolic exporter: single-transaction QF_BV / QF_ABV (native
+// Table arrays), optional --four-state (exact gfsim::FourState v/k/z planes),
+// optional --modular FIFO cut-points, and canonical Merkle subgraph digests.
 #include "pycircuit/Dialect/ACIR/ACIRDialect.h"
 #include "pycircuit/Dialect/GFIR/GFIRDialect.h"
 #include "pycircuit/Dialect/GFIR/StructuredProgram.h"
@@ -7,9 +8,12 @@
 #include "mlir/Parser/Parser.h"
 #include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/StringExtras.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
+#include "llvm/Support/MathExtras.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <map>
@@ -20,14 +24,70 @@ namespace gf = acir::gfir;
 namespace json = llvm::json;
 
 namespace {
-// An optional sidecar describing the very same SSA bindings as the SMT step.
-// Reads alias their live term. The access log preserves the order of Rule
-// reads and writes, including snapshots superseded by later writes.
-// Also records indexed state-group templates and multi-cycle uninterpreted
-// payload-only inputs for downstream QF_UFBV table/sort abstraction.
+
+std::string sha256Hex(StringRef bytes) {
+  llvm::SHA256 hash;
+  hash.update(bytes);
+  return llvm::toHex(hash.final(), /*LowerCase=*/true);
+}
+
+std::string bvZeros(uint64_t width) {
+  return "#b" + std::string(width, '0');
+}
+
+std::string bvOnes(uint64_t width) {
+  return "#b" + std::string(width, '1');
+}
+
+std::string bvFromU64(uint64_t value, unsigned width) {
+  llvm::APInt bits(width, value);
+  llvm::SmallString<64> raw;
+  bits.toStringUnsigned(raw, /*Radix=*/2);
+  std::string padded(width > raw.size() ? width - raw.size() : 0, '0');
+  padded += raw.str();
+  return "#b" + padded;
+}
+
+struct PatternPlanes {
+  std::string v, k, z;
+  bool fullyKnown = true;
+};
+
+PatternPlanes decodePattern4(StringRef pattern) {
+  PatternPlanes planes;
+  planes.v.reserve(pattern.size());
+  planes.k.reserve(pattern.size());
+  planes.z.reserve(pattern.size());
+  for (char c : pattern) {
+    if (c == '0') {
+      planes.v.push_back('0');
+      planes.k.push_back('1');
+      planes.z.push_back('0');
+    } else if (c == '1') {
+      planes.v.push_back('1');
+      planes.k.push_back('1');
+      planes.z.push_back('0');
+    } else if (c == 'z') {
+      planes.v.push_back('0');
+      planes.k.push_back('0');
+      planes.z.push_back('1');
+      planes.fullyKnown = false;
+    } else {
+      planes.v.push_back('0');
+      planes.k.push_back('0');
+      planes.z.push_back('0');
+      planes.fullyKnown = false;
+    }
+  }
+  return planes;
+}
+
 struct StepGraph {
-  json::Object nodes, init, next, outputs, stateGroups;
-  json::Array order, accesses, payloadOnlyInputs;
+  bool fourState = false;
+  bool modular = false;
+  std::string subgraphDigest;
+  json::Object nodes, tables, init, next, outputs, stateGroups, coneDigests;
+  json::Array order, accesses, fifos, payloadOnlyInputs, bitSliceSymmetricInputs;
 
   void node(StringRef id, StringRef opcode, uint64_t width,
             ArrayRef<std::string> args = {}, json::Object attrs = {}) {
@@ -40,7 +100,13 @@ struct StepGraph {
   llvm::Error write(StringRef path) {
     return llvm::writeToOutput(path, [&](llvm::raw_ostream &os) {
       json::Object obj;
+      obj["four_state"] = fourState;
+      obj["modular"] = modular;
+      obj["subgraph_digest"] = subgraphDigest;
+      obj["cone_digests"] = std::move(coneDigests);
       obj["nodes"] = std::move(nodes);
+      obj["tables"] = std::move(tables);
+      obj["fifos"] = std::move(fifos);
       obj["init"] = std::move(init);
       obj["next"] = std::move(next);
       obj["outputs"] = std::move(outputs);
@@ -48,6 +114,7 @@ struct StepGraph {
       obj["accesses"] = std::move(accesses);
       obj["state_groups"] = std::move(stateGroups);
       obj["payload_only_inputs"] = std::move(payloadOnlyInputs);
+      obj["bit_slice_symmetric_inputs"] = std::move(bitSliceSymmetricInputs);
       os << json::Value(std::move(obj)) << '\n';
       return llvm::Error::success();
     });
@@ -58,14 +125,39 @@ struct SelectEdge {
   std::string result, onTrue, onFalse;
 };
 
+struct BitwiseEdge {
+  std::string result;
+  SmallVector<std::string, 3> dataOperands;
+};
+
+struct TableMeta {
+  std::string name;
+  uint64_t size = 0;
+  unsigned indexWidth = 0;
+  uint64_t elementWidth = 0;
+};
+
 class StepEmitter {
   ac::HardwareAnalysis hardware;
   llvm::raw_ostream &out;
   StepGraph *graph;
+  bool fourState = false;
+  bool modular = false;
+  bool hasTables = false;
+  std::string bodyText;
+  llvm::raw_string_ostream body;
+
   DenseMap<Value, std::string> terms;
+  DenseMap<Value, uint64_t> termWidths;
+  llvm::StringMap<TableMeta> stateTables;
+  llvm::StringMap<std::string> termDigests;
+  llvm::StringSet<> staticallyKnownTerms;
   SmallVector<std::string> inputNames, stateNames, committed, candidate;
+  SmallVector<bool> stateIsTable;
   SmallVector<SelectEdge> selectEdges;
+  SmallVector<BitwiseEdge> bitwiseEdges;
   llvm::StringSet<> interpretedTerms;
+  llvm::StringSet<> crossBitTerms;
   unsigned serial = 0;
 
   static bool simple(StringRef name) {
@@ -92,9 +184,50 @@ class StepEmitter {
     return std::make_pair(std::move(pattern), ordinal);
   }
 
-  void populateMetadata() {
+  void recordLeafDigest(StringRef term, StringRef kind, uint64_t width,
+                        StringRef extra = "") {
+    std::string seed =
+        ("leaf:" + kind + ":" + term + ":" + std::to_string(width) + ":" + extra)
+            .str();
+    termDigests[term] = sha256Hex(seed);
+  }
+
+  void recordOpDigest(StringRef term, StringRef opcode, uint64_t width,
+                      ArrayRef<std::string> args, StringRef extra = "") {
+    std::string seed =
+        ("op:" + opcode + ":" + std::to_string(width) + ":" + extra).str();
+    for (const std::string &arg : args) {
+      seed += ":";
+      auto found = termDigests.find(arg);
+      seed += (found != termDigests.end()) ? found->second : arg;
+    }
+    termDigests[term] = sha256Hex(seed);
+  }
+
+  void populateMetadata(const llvm::StringMap<std::string> &outputMap) {
+    std::map<std::string, std::string> cones;
+    for (auto [index, nextTerm] : llvm::enumerate(candidate)) {
+      std::string stateKey = "state:" + stateNames[index];
+      auto found = termDigests.find(nextTerm);
+      cones[stateKey] =
+          (found != termDigests.end()) ? found->second : sha256Hex(nextTerm);
+    }
+    for (const auto &entry : outputMap) {
+      std::string outKey = ("output:" + entry.getKey()).str();
+      auto found = termDigests.find(entry.getValue());
+      cones[outKey] = (found != termDigests.end()) ? found->second
+                                                   : sha256Hex(entry.getValue());
+    }
+    std::string rootSeed = fourState ? "mode:4state" : "mode:2state";
+    for (const auto &[k, digest] : cones) {
+      rootSeed += "|" + k + "=" + digest;
+      if (graph)
+        graph->coneDigests[k] = digest;
+    }
     if (!graph)
       return;
+    graph->subgraphDigest = sha256Hex(rootSeed);
+
     std::map<std::string, SmallVector<std::pair<uint64_t, std::string>>> groups;
     for (const std::string &varName : stateNames) {
       if (auto indexed = indexedTemplate(varName))
@@ -110,8 +243,6 @@ class StepEmitter {
       graph->stateGroups[pattern] = std::move(arr);
     }
 
-    // Fixed-point backward propagation of bit-interpreted terms across
-    // value-preserving select data arms and multi-cycle state updates.
     bool changed = true;
     while (changed) {
       changed = false;
@@ -126,22 +257,297 @@ class StepEmitter {
           changed |= interpretedTerms.insert(nextTerm).second;
       }
     }
-    SmallVector<std::string> payloadInputs;
+
+    changed = true;
+    while (changed) {
+      changed = false;
+      for (const auto &edge : bitwiseEdges) {
+        if (!crossBitTerms.contains(edge.result))
+          continue;
+        for (const std::string &opnd : edge.dataOperands)
+          changed |= crossBitTerms.insert(opnd).second;
+      }
+      for (auto [index, nextTerm] : llvm::enumerate(candidate)) {
+        if (crossBitTerms.contains(committed[index]))
+          changed |= crossBitTerms.insert(nextTerm).second;
+      }
+    }
+
+    SmallVector<std::string> payloadInputs, sliceInputs;
     for (const std::string &inName : inputNames) {
       if (!interpretedTerms.contains("i_" + inName))
         payloadInputs.push_back(inName);
+      if (!crossBitTerms.contains("i_" + inName))
+        sliceInputs.push_back(inName);
     }
     llvm::sort(payloadInputs);
+    llvm::sort(sliceInputs);
     for (const std::string &inName : payloadInputs)
       graph->payloadOnlyInputs.emplace_back(inName);
+    for (const std::string &inName : sliceInputs)
+      graph->bitSliceSymmetricInputs.emplace_back(inName);
   }
 
-  void declare(StringRef name, uint64_t width) {
-    out << "(declare-fun " << name << " () (_ BitVec " << width << "))\n";
+  void declareScalar(StringRef name, uint64_t width, bool constrainFourState) {
+    if (!fourState) {
+      body << "(declare-fun " << name << " () (_ BitVec " << width << "))\n";
+      return;
+    }
+    for (StringRef plane : {"_v", "_k", "_z"})
+      body << "(declare-fun " << name << plane << " () (_ BitVec " << width
+           << "))\n";
+    if (constrainFourState)
+      body << "(assert (= (bvand " << name << "_k " << name << "_z) "
+           << bvZeros(width) << "))\n";
   }
 
-  void equation(StringRef name, StringRef value) {
-    out << "(assert (= " << name << " " << value << "))\n";
+  void declareTable(StringRef name, const TableMeta &meta) {
+    body << "(declare-fun " << name << " () (Array (_ BitVec " << meta.indexWidth
+         << ") (_ BitVec " << meta.elementWidth << ")))\n";
+  }
+
+  void definePlane(StringRef name, StringRef suffix, uint64_t width,
+                   StringRef expr) {
+    body << "(define-fun " << name << suffix << " () (_ BitVec " << width
+         << ") " << expr << ")\n";
+  }
+
+  void equationScalar(StringRef lhs, StringRef rhsTerm) {
+    if (!fourState) {
+      body << "(assert (= " << lhs << " " << rhsTerm << "))\n";
+      return;
+    }
+    for (StringRef plane : {"_v", "_k", "_z"})
+      body << "(assert (= " << lhs << plane << " " << rhsTerm << plane
+           << "))\n";
+  }
+
+  std::string resizeIndexExpr(StringRef idxTerm, uint64_t fromWidth,
+                              unsigned targetWidth) {
+    if (fromWidth == targetWidth)
+      return idxTerm.str();
+    if (fromWidth > targetWidth)
+      return "((_ extract " + std::to_string(targetWidth - 1) + " 0) " +
+             idxTerm.str() + ")";
+    return "((_ zero_extend " + std::to_string(targetWidth - fromWidth) + ") " +
+           idxTerm.str() + ")";
+  }
+
+  LogicalResult computeFourState(Operation &op, uint64_t width,
+                                 ArrayRef<std::string> args, StringRef name,
+                                 StringRef &opcode, json::Object &attrs,
+                                 bool &marksAllInterpreted,
+                                 bool &isBitwiseHomomorphic) {
+    std::string vExpr, kExpr, zExpr = bvZeros(width);
+    bool knownOut = false;
+    if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
+      StringRef pattern = constant.getPattern();
+      auto planes = decodePattern4(pattern);
+      vExpr = "#b" + planes.v;
+      kExpr = "#b" + planes.k;
+      zExpr = "#b" + planes.z;
+      knownOut = planes.fullyKnown;
+      opcode = "const";
+      attrs["bits"] = pattern.str();
+      isBitwiseHomomorphic = true;
+    } else if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
+      auto value = hardware.evaluateStatic(constant.getValue(), {}, &op);
+      if (failed(value))
+        return failure();
+      auto integer = dyn_cast<ac::MathIntAttr>(*value);
+      if (!integer)
+        return op.emitOpError("SMT requires a static integer bits constant");
+      llvm::APSInt parsed(integer.getCanonicalValue());
+      if (parsed.isNegative() || parsed.getActiveBits() > width)
+        return op.emitOpError("SMT bits constant exceeds result width");
+      llvm::APInt bits = parsed.zextOrTrunc(width);
+      llvm::SmallString<64> raw;
+      bits.toStringUnsigned(raw, /*Radix=*/2);
+      std::string padded(width - raw.size(), '0');
+      padded += raw.str();
+      vExpr = "#b" + padded;
+      kExpr = bvOnes(width);
+      knownOut = true;
+      opcode = "const";
+      attrs["bits"] = padded;
+      isBitwiseHomomorphic = true;
+    } else if (auto unary = dyn_cast<ac::BitsUnaryOp>(op)) {
+      if (unary.getOpcode() != "not")
+        return op.emitOpError("unsupported SMT unary operation");
+      vExpr = "(bvnot " + args[0] + "_v)";
+      kExpr = args[0] + "_k";
+      knownOut = staticallyKnownTerms.contains(args[0]);
+      opcode = "not";
+      isBitwiseHomomorphic = true;
+    } else if (auto binary = dyn_cast<ac::BitsBinaryOp>(op)) {
+      StringRef code = binary.getOpcode();
+      opcode = code;
+      bool bothKnown = staticallyKnownTerms.contains(args[0]) &&
+                       staticallyKnownTerms.contains(args[1]);
+      if (code == "and") {
+        vExpr = "(bvand " + args[0] + "_v " + args[1] + "_v)";
+        std::string z0 = "(bvor (bvand " + args[0] + "_k (bvnot " + args[0] +
+                         "_v)) (bvand " + args[1] + "_k (bvnot " + args[1] +
+                         "_v)))";
+        std::string o1 = "(bvand (bvand " + args[0] + "_k " + args[0] +
+                         "_v) (bvand " + args[1] + "_k " + args[1] + "_v))";
+        kExpr = "(bvor " + z0 + " " + o1 + ")";
+        knownOut = bothKnown;
+        isBitwiseHomomorphic = true;
+      } else if (code == "or") {
+        vExpr = "(bvor " + args[0] + "_v " + args[1] + "_v)";
+        std::string o1 = "(bvor (bvand " + args[0] + "_k " + args[0] +
+                         "_v) (bvand " + args[1] + "_k " + args[1] + "_v))";
+        std::string z0 = "(bvand (bvand " + args[0] + "_k (bvnot " + args[0] +
+                         "_v)) (bvand " + args[1] + "_k (bvnot " + args[1] +
+                         "_v)))";
+        kExpr = "(bvor " + z0 + " " + o1 + ")";
+        knownOut = bothKnown;
+        isBitwiseHomomorphic = true;
+      } else if (code == "xor") {
+        vExpr = "(bvxor " + args[0] + "_v " + args[1] + "_v)";
+        kExpr = "(bvand " + args[0] + "_k " + args[1] + "_k)";
+        knownOut = bothKnown;
+        isBitwiseHomomorphic = true;
+      } else if (code == "add" || code == "sub" || code == "mul" ||
+                 code == "shl" || code == "lshr" || code == "ashr") {
+        auto lhsW = hardware.getPackedWidth(op.getOperand(0).getType(), {}, &op);
+        if (failed(lhsW))
+          return failure();
+        std::string allK = "(= (bvand " + args[0] + "_k " + args[1] + "_k) " +
+                           bvOnes(*lhsW) + ")";
+        vExpr = "(ite " + allK + " (bv" + code.str() + " " + args[0] + "_v " +
+                args[1] + "_v) " + bvZeros(width) + ")";
+        kExpr = "(ite " + allK + " " + bvOnes(width) + " " + bvZeros(width) +
+                ")";
+        knownOut = bothKnown;
+      } else {
+        return op.emitOpError("unsupported SMT binary operation");
+      }
+    } else if (auto cmp = dyn_cast<ac::BitsCompareOp>(op)) {
+      StringRef pred = cmp.getPredicate();
+      opcode = pred;
+      auto opW = hardware.getPackedWidth(cmp.getLhs().getType(), {}, &op);
+      if (failed(opW))
+        return failure();
+      if (pred == "case_eq") {
+        std::string eqPlanes =
+            "(and (= " + args[0] + "_k " + args[1] + "_k) (= " + args[0] +
+            "_z " + args[1] + "_z) (= (bvand (bvxor " + args[0] + "_v " +
+            args[1] + "_v) " + args[0] + "_k) " + bvZeros(*opW) + "))";
+        vExpr = "(ite " + eqPlanes + " #b1 #b0)";
+        kExpr = "#b1";
+        knownOut = true;
+      } else if (pred == "eq" || pred == "ne") {
+        std::string diff =
+            "(distinct (bvand (bvxor " + args[0] + "_v " + args[1] +
+            "_v) (bvand " + args[0] + "_k " + args[1] + "_k)) " +
+            bvZeros(*opW) + ")";
+        std::string fullK = "(= (bvand " + args[0] + "_k " + args[1] + "_k) " +
+                            bvOnes(*opW) + ")";
+        std::string onDiff = pred == "ne" ? "#b1" : "#b0";
+        std::string onEq = pred == "eq" ? "#b1" : "#b0";
+        vExpr = "(ite " + diff + " " + onDiff + " (ite " + fullK + " " + onEq +
+                " #b0))";
+        kExpr = "(ite (or " + diff + " " + fullK + ") #b1 #b0)";
+        knownOut = staticallyKnownTerms.contains(args[0]) &&
+                   staticallyKnownTerms.contains(args[1]);
+      } else if (pred == "ult" || pred == "ule" || pred == "ugt" ||
+                 pred == "uge" || pred == "slt" || pred == "sle" ||
+                 pred == "sgt" || pred == "sge") {
+        std::string fullK = "(= (bvand " + args[0] + "_k " + args[1] + "_k) " +
+                            bvOnes(*opW) + ")";
+        vExpr = "(ite " + fullK + " (ite (bv" + pred.str() + " " + args[0] +
+                "_v " + args[1] + "_v) #b1 #b0) #b0)";
+        kExpr = "(ite " + fullK + " #b1 #b0)";
+        knownOut = staticallyKnownTerms.contains(args[0]) &&
+                   staticallyKnownTerms.contains(args[1]);
+      } else {
+        return op.emitOpError("unsupported SMT comparison");
+      }
+    } else if (isa<ac::BitsSelectOp>(op)) {
+      opcode = "select";
+      marksAllInterpreted = false;
+      isBitwiseHomomorphic = true;
+      std::string cKnown = "(= " + args[0] + "_k #b1)";
+      std::string cTrue = "(= " + args[0] + "_v #b1)";
+      std::string commonK = "(bvand (bvand " + args[1] + "_k " + args[2] +
+                            "_k) (bvnot (bvxor " + args[1] + "_v " + args[2] +
+                            "_v)))";
+      std::string commonZ = "(bvand " + args[1] + "_z " + args[2] + "_z)";
+      vExpr = "(ite " + cKnown + " (ite " + cTrue + " " + args[1] + "_v " +
+              args[2] + "_v) " + args[1] + "_v)";
+      kExpr = "(ite " + cKnown + " (ite " + cTrue + " " + args[1] + "_k " +
+              args[2] + "_k) " + commonK + ")";
+      zExpr = "(ite " + cKnown + " (ite " + cTrue + " " + args[1] + "_z " +
+              args[2] + "_z) " + commonZ + ")";
+      knownOut = staticallyKnownTerms.contains(args[0]) &&
+                 staticallyKnownTerms.contains(args[1]) &&
+                 staticallyKnownTerms.contains(args[2]);
+    } else if (isa<ac::BitsConcatOp>(op)) {
+      opcode = "concat";
+      vExpr = args.front() + "_v";
+      kExpr = args.front() + "_k";
+      zExpr = args.front() + "_z";
+      knownOut = staticallyKnownTerms.contains(args.front());
+      for (const auto &arg : llvm::drop_begin(args)) {
+        vExpr = "(concat " + vExpr + " " + arg + "_v)";
+        kExpr = "(concat " + kExpr + " " + arg + "_k)";
+        zExpr = "(concat " + zExpr + " " + arg + "_z)";
+        knownOut &= staticallyKnownTerms.contains(arg);
+      }
+    } else if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
+      auto value = hardware.evaluateStatic(extract.getLow(), {}, &op);
+      if (failed(value))
+        return failure();
+      auto low = ac::detail::naturalHardwareStatic(*value, &op, false);
+      if (failed(low))
+        return failure();
+      std::string slice = "(_ extract " + std::to_string(*low + width - 1) +
+                          " " + std::to_string(*low) + ") ";
+      vExpr = "(" + slice + args[0] + "_v)";
+      kExpr = "(" + slice + args[0] + "_k)";
+      zExpr = "(" + slice + args[0] + "_z)";
+      knownOut = staticallyKnownTerms.contains(args[0]);
+      opcode = "extract";
+      attrs["low"] = *low;
+    } else if (auto resize = dyn_cast<ac::BitsResizeOp>(op)) {
+      opcode = "resize";
+      attrs["mode"] = resize.getMode().str();
+      auto from = hardware.getPackedWidth(resize.getInput().getType(), {}, &op);
+      if (failed(from))
+        return failure();
+      if (resize.getMode() == "trunc") {
+        std::string slice =
+            "(_ extract " + std::to_string(width - 1) + " 0) ";
+        vExpr = "(" + slice + args[0] + "_v)";
+        kExpr = "(" + slice + args[0] + "_k)";
+        zExpr = "(" + slice + args[0] + "_z)";
+      } else if (resize.getMode() == "sext") {
+        std::string ext =
+            "(_ sign_extend " + std::to_string(width - *from) + ") ";
+        vExpr = "(" + ext + args[0] + "_v)";
+        kExpr = "(" + ext + args[0] + "_k)";
+        zExpr = "(" + ext + args[0] + "_z)";
+      } else {
+        uint64_t pad = width - *from;
+        std::string ext = "(_ zero_extend " + std::to_string(pad) + ") ";
+        vExpr = "(" + ext + args[0] + "_v)";
+        kExpr = "(concat " + bvOnes(pad) + " " + args[0] + "_k)";
+        zExpr = "(" + ext + args[0] + "_z)";
+      }
+      knownOut = staticallyKnownTerms.contains(args[0]);
+    } else {
+      return op.emitOpError("unsupported four-state SMT expression");
+    }
+
+    definePlane(name, "_v", width, vExpr);
+    definePlane(name, "_k", width, kExpr);
+    definePlane(name, "_z", width, zExpr);
+    if (knownOut)
+      staticallyKnownTerms.insert(name);
+    attrs["statically_known"] = knownOut;
+    return success();
   }
 
   LogicalResult compute(Operation &op) {
@@ -159,114 +565,169 @@ class StepEmitter {
         return op.emitOpError("unavailable operand in SMT schedule");
       args.push_back(found->second);
     }
-    std::string expr;
+    std::string name = "v" + std::to_string(serial++);
     StringRef opcode;
     json::Object attrs;
+    std::string digestExtra;
     bool marksAllArgsInterpreted = true;
-    if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
-      StringRef pattern = constant.getPattern();
-      if (pattern.find_first_not_of("01") != StringRef::npos)
-        return op.emitOpError("SMT does not abstract X/Z constants");
-      expr = "#b" + pattern.str();
-      opcode = "const";
-      if (graph)
-        attrs["bits"] = pattern.str();
-    } else if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
-      auto value = hardware.evaluateStatic(constant.getValue(), {}, &op);
-      if (failed(value))
+    bool isBitwiseHomomorphic = false;
+
+    if (fourState) {
+      if (isa<ac::TableReadOp>(op))
+        return op.emitOpError("four-state SMT does not abstract Table reads");
+      if (failed(computeFourState(op, *width, args, name, opcode, attrs,
+                                  marksAllArgsInterpreted,
+                                  isBitwiseHomomorphic)))
         return failure();
-      auto integer = dyn_cast<ac::MathIntAttr>(*value);
-      if (!integer)
-        return op.emitOpError("SMT requires a static integer bits constant");
-      llvm::APSInt parsed(integer.getCanonicalValue());
-      if (parsed.isNegative() || parsed.getActiveBits() > *width)
-        return op.emitOpError("SMT bits constant exceeds result width");
-      llvm::APInt bits = parsed.zextOrTrunc(*width);
-      llvm::SmallString<64> raw;
-      bits.toStringUnsigned(raw, /*Radix=*/2);
-      std::string padded(*width - raw.size(), '0');
-      padded += raw.str();
-      expr = "#b" + padded;
-      opcode = "const";
-      if (graph)
-        attrs["bits"] = padded;
-    } else if (auto unary = dyn_cast<ac::BitsUnaryOp>(op)) {
-      if (unary.getOpcode() != "not")
-        return op.emitOpError("unsupported SMT unary operation");
-      expr = "(bvnot " + args[0] + ")";
-      opcode = unary.getOpcode();
-    } else if (auto binary = dyn_cast<ac::BitsBinaryOp>(op)) {
-      StringRef code = binary.getOpcode();
-      if (code != "and" && code != "or" && code != "xor" && code != "add" &&
-          code != "sub" && code != "mul" && code != "shl" && code != "lshr" &&
-          code != "ashr")
-        return op.emitOpError("unsupported SMT binary operation");
-      expr = "(bv" + code.str() + " " + args[0] + " " + args[1] + ")";
-      opcode = code;
-    } else if (auto cmp = dyn_cast<ac::BitsCompareOp>(op)) {
-      StringRef pred = cmp.getPredicate();
-      std::string code;
-      if (pred == "eq" || pred == "ne")
-        code = pred == "eq" ? "=" : "distinct";
-      else if (pred == "ult" || pred == "ule" || pred == "ugt" ||
-               pred == "uge" || pred == "slt" || pred == "sle" ||
-               pred == "sgt" || pred == "sge")
-        code = "bv" + pred.str();
-      else
-        return op.emitOpError("unsupported SMT comparison");
-      expr = "(ite (" + code + " " + args[0] + " " + args[1] + ") #b1 #b0)";
-      opcode = pred;
-    } else if (isa<ac::BitsSelectOp>(op)) {
-      expr = "(ite (= " + args[0] + " #b1) " + args[1] + " " + args[2] + ")";
-      opcode = "select";
-      marksAllArgsInterpreted = false;
-    } else if (isa<ac::BitsConcatOp>(op)) {
-      opcode = "concat";
-      expr = args.front();
-      for (const auto &arg : llvm::drop_begin(args))
-        expr = "(concat " + expr + " " + arg + ")";
-    } else if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
-      auto value = hardware.evaluateStatic(extract.getLow(), {}, &op);
-      if (failed(value))
-        return failure();
-      auto low = ac::detail::naturalHardwareStatic(*value, &op, false);
-      if (failed(low))
-        return failure();
-      expr = "((_ extract " + std::to_string(*low + *width - 1) + " " +
-             std::to_string(*low) + ") " + args[0] + ")";
-      opcode = "extract";
-      if (graph)
-        attrs["low"] = *low;
-    } else if (auto resize = dyn_cast<ac::BitsResizeOp>(op)) {
-      opcode = "resize";
-      if (graph)
-        attrs["mode"] = resize.getMode().str();
-      auto from = hardware.getPackedWidth(resize.getInput().getType(), {}, &op);
-      if (failed(from))
-        return failure();
-      if (resize.getMode() == "trunc") {
-        expr =
-            "((_ extract " + std::to_string(*width - 1) + " 0) " + args[0] + ")";
-      } else {
-        std::string mode =
-            resize.getMode() == "sext" ? "sign_extend" : "zero_extend";
-        expr = "((_ " + mode + " " + std::to_string(*width - *from) + ") " +
-               args[0] + ")";
-      }
     } else {
-      return op.emitOpError("unsupported SMT expression");
+      std::string expr;
+      if (auto constant = dyn_cast<ac::BitsConstant4Op>(op)) {
+        StringRef pattern = constant.getPattern();
+        if (pattern.find_first_not_of("01") != StringRef::npos)
+          return op.emitOpError("SMT does not abstract X/Z constants");
+        expr = "#b" + pattern.str();
+        opcode = "const";
+        digestExtra = pattern.str();
+        attrs["bits"] = pattern.str();
+        staticallyKnownTerms.insert(name);
+        isBitwiseHomomorphic = true;
+      } else if (auto constant = dyn_cast<ac::BitsConstantOp>(op)) {
+        auto value = hardware.evaluateStatic(constant.getValue(), {}, &op);
+        if (failed(value))
+          return failure();
+        auto integer = dyn_cast<ac::MathIntAttr>(*value);
+        if (!integer)
+          return op.emitOpError("SMT requires a static integer bits constant");
+        llvm::APSInt parsed(integer.getCanonicalValue());
+        if (parsed.isNegative() || parsed.getActiveBits() > *width)
+          return op.emitOpError("SMT bits constant exceeds result width");
+        llvm::APInt bits = parsed.zextOrTrunc(*width);
+        llvm::SmallString<64> raw;
+        bits.toStringUnsigned(raw, /*Radix=*/2);
+        std::string padded(*width - raw.size(), '0');
+        padded += raw.str();
+        expr = "#b" + padded;
+        opcode = "const";
+        digestExtra = padded;
+        attrs["bits"] = padded;
+        staticallyKnownTerms.insert(name);
+        isBitwiseHomomorphic = true;
+      } else if (auto unary = dyn_cast<ac::BitsUnaryOp>(op)) {
+        if (unary.getOpcode() != "not")
+          return op.emitOpError("unsupported SMT unary operation");
+        expr = "(bvnot " + args[0] + ")";
+        opcode = unary.getOpcode();
+        isBitwiseHomomorphic = true;
+      } else if (auto binary = dyn_cast<ac::BitsBinaryOp>(op)) {
+        StringRef code = binary.getOpcode();
+        if (code != "and" && code != "or" && code != "xor" && code != "add" &&
+            code != "sub" && code != "mul" && code != "shl" && code != "lshr" &&
+            code != "ashr")
+          return op.emitOpError("unsupported SMT binary operation");
+        expr = "(bv" + code.str() + " " + args[0] + " " + args[1] + ")";
+        opcode = code;
+        isBitwiseHomomorphic = (code == "and" || code == "or" || code == "xor");
+      } else if (auto cmp = dyn_cast<ac::BitsCompareOp>(op)) {
+        StringRef pred = cmp.getPredicate();
+        std::string code;
+        if (pred == "eq" || pred == "ne" || pred == "case_eq")
+          code = pred == "ne" ? "distinct" : "=";
+        else if (pred == "ult" || pred == "ule" || pred == "ugt" ||
+                 pred == "uge" || pred == "slt" || pred == "sle" ||
+                 pred == "sgt" || pred == "sge")
+          code = "bv" + pred.str();
+        else
+          return op.emitOpError("unsupported SMT comparison");
+        expr = "(ite (" + code + " " + args[0] + " " + args[1] + ") #b1 #b0)";
+        opcode = pred;
+      } else if (isa<ac::BitsSelectOp>(op)) {
+        expr = "(ite (= " + args[0] + " #b1) " + args[1] + " " + args[2] + ")";
+        opcode = "select";
+        marksAllArgsInterpreted = false;
+        isBitwiseHomomorphic = true;
+      } else if (isa<ac::BitsConcatOp>(op)) {
+        opcode = "concat";
+        expr = args.front();
+        for (const auto &arg : llvm::drop_begin(args))
+          expr = "(concat " + expr + " " + arg + ")";
+      } else if (auto extract = dyn_cast<ac::BitsExtractOp>(op)) {
+        auto value = hardware.evaluateStatic(extract.getLow(), {}, &op);
+        if (failed(value))
+          return failure();
+        auto low = ac::detail::naturalHardwareStatic(*value, &op, false);
+        if (failed(low))
+          return failure();
+        expr = "((_ extract " + std::to_string(*low + *width - 1) + " " +
+               std::to_string(*low) + ") " + args[0] + ")";
+        opcode = "extract";
+        digestExtra = std::to_string(*low);
+        attrs["low"] = *low;
+      } else if (auto resize = dyn_cast<ac::BitsResizeOp>(op)) {
+        opcode = "resize";
+        digestExtra = resize.getMode().str();
+        attrs["mode"] = resize.getMode().str();
+        auto from =
+            hardware.getPackedWidth(resize.getInput().getType(), {}, &op);
+        if (failed(from))
+          return failure();
+        if (resize.getMode() == "trunc") {
+          expr = "((_ extract " + std::to_string(*width - 1) + " 0) " +
+                 args[0] + ")";
+        } else {
+          std::string mode =
+              resize.getMode() == "sext" ? "sign_extend" : "zero_extend";
+          expr = "((_ " + mode + " " + std::to_string(*width - *from) + ") " +
+                 args[0] + ")";
+        }
+      } else if (auto tblRead = dyn_cast<ac::TableReadOp>(op)) {
+        auto tblIt = stateTables.find(args[0]);
+        if (tblIt == stateTables.end())
+          return op.emitOpError("table.read requires a tracked SMT Table");
+        auto idxW =
+            hardware.getPackedWidth(tblRead.getIndex().getType(), {}, &op);
+        if (failed(idxW))
+          return failure();
+        std::string normIdx =
+            resizeIndexExpr(args[1], *idxW, tblIt->second.indexWidth);
+        expr = "(select " + args[0] + " " + normIdx + ")";
+        opcode = "table_read";
+        marksAllArgsInterpreted = false;
+        interpretedTerms.insert(args[1]);
+        crossBitTerms.insert(args[1]);
+      } else {
+        return op.emitOpError("unsupported SMT expression");
+      }
+      definePlane(name, "", *width, expr);
+      attrs["statically_known"] = true;
     }
-    std::string name = "v" + std::to_string(serial++);
-    out << "(define-fun " << name << " () (_ BitVec " << *width << ") " << expr
-        << ")\n";
+
     terms[result] = name;
+    termWidths[result] = *width;
+    recordOpDigest(name, opcode, *width, args, digestExtra);
+
     if (marksAllArgsInterpreted) {
       for (const std::string &arg : args)
         interpretedTerms.insert(arg);
-    } else {
+    } else if (opcode == "select") {
       interpretedTerms.insert(args[0]);
       selectEdges.push_back({name, args[1], args[2]});
     }
+
+    if (isBitwiseHomomorphic) {
+      if (opcode == "select") {
+        crossBitTerms.insert(args[0]);
+        bitwiseEdges.push_back({name, {args[1], args[2]}});
+      } else if (!args.empty()) {
+        BitwiseEdge bEdge{name, {}};
+        for (const std::string &arg : args)
+          bEdge.dataOperands.push_back(arg);
+        bitwiseEdges.push_back(std::move(bEdge));
+      }
+    } else if (opcode != "table_read") {
+      for (const std::string &arg : args)
+        crossBitTerms.insert(arg);
+    }
+
     if (graph) {
       graph->node(name, opcode, *width, args, std::move(attrs));
       graph->order.emplace_back(name);
@@ -277,41 +738,89 @@ class StepEmitter {
   LogicalResult transaction(const gf::StructuredClocked &plan) {
     const auto &rule = plan.rules.front();
     auto op = rule.operation;
-    auto &body = op.getBody().front();
+    auto &bodyBlock = op.getBody().front();
     for (auto [arg, input] :
-         llvm::zip_equal(body.getArguments(), op.getCaptures())) {
+         llvm::zip_equal(bodyBlock.getArguments(), op.getCaptures())) {
       auto found = terms.find(input);
       if (found == terms.end())
         return op.emitOpError("unavailable SMT capture");
       terms[arg] = std::string(found->second);
+      if (stateTables.contains(found->second))
+        stateTables[terms[arg]] = stateTables[found->second];
     }
-    // Writes replace the candidate, while a previously read SSA value retains
-    // its old term. Only later reads within this Rule observe the replacement.
-    for (Operation &step : body.without_terminator()) {
+    for (Operation &step : bodyBlock.without_terminator()) {
       if (isa<gf::ReadOp, gf::WriteOp>(step)) {
         auto access = plan.stateAccesses.find(&step);
         if (access == plan.stateAccesses.end())
           return step.emitOpError("expected local SMT state");
-        auto &slot = candidate[access->second];
+        unsigned slotIdx = access->second;
+        auto &slot = candidate[slotIdx];
         if (auto write = dyn_cast<gf::WriteOp>(step)) {
+          if (plan.writePaths.contains(&step))
+            return step.emitOpError("SMT field-path writes are unsupported");
           auto found = terms.find(write.getValue());
-          if (found == terms.end() || write.getIndex() ||
-              plan.writePaths.contains(&step))
-            return step.emitOpError("expected a whole scalar SMT write");
-          slot = found->second;
+          if (found == terms.end())
+            return step.emitOpError("unavailable SMT write value");
+          if (Value idxVal = write.getIndex()) {
+            if (!stateIsTable[slotIdx] || fourState)
+              return step.emitOpError(
+                  "indexed SMT write requires a two-state Table variable");
+            auto idxFound = terms.find(idxVal);
+            auto idxW =
+                hardware.getPackedWidth(idxVal.getType(), {}, &step);
+            if (idxFound == terms.end() || failed(idxW))
+              return step.emitOpError("unavailable SMT Table write index");
+            const TableMeta meta = stateTables[committed[slotIdx]];
+            std::string normIdx =
+                resizeIndexExpr(idxFound->second, *idxW, meta.indexWidth);
+            unsigned cmpW = std::max<unsigned>(*idxW, meta.indexWidth + 1);
+            std::string cmpIdx =
+                resizeIndexExpr(idxFound->second, *idxW, cmpW);
+            std::string bound = bvFromU64(meta.size, cmpW);
+            std::string storeTerm = "v" + std::to_string(serial++);
+            body << "(define-fun " << storeTerm << " () (Array (_ BitVec "
+                 << meta.indexWidth << ") (_ BitVec " << meta.elementWidth
+                 << ")) (ite (bvult " << cmpIdx << " " << bound << ") (store "
+                 << slot << " " << normIdx << " " << found->second << ") "
+                 << slot << "))\n";
+            interpretedTerms.insert(idxFound->second);
+            crossBitTerms.insert(idxFound->second);
+            selectEdges.push_back({storeTerm, found->second, slot});
+            bitwiseEdges.push_back({storeTerm, {found->second, slot}});
+            recordOpDigest(storeTerm, "table_store", meta.elementWidth,
+                           {slot, idxFound->second, found->second},
+                           std::to_string(meta.size));
+            stateTables[storeTerm] = meta;
+            if (graph) {
+              json::Object attrs;
+              attrs["table"] = meta.name;
+              attrs["size"] = meta.size;
+              graph->node(storeTerm, "table_store", meta.elementWidth,
+                          {slot, idxFound->second, found->second},
+                          std::move(attrs));
+              graph->order.emplace_back(storeTerm);
+            }
+            slot = storeTerm;
+          } else {
+            if (stateIsTable[slotIdx])
+              stateTables[found->second] = stateTables[committed[slotIdx]];
+            slot = found->second;
+          }
         } else {
           terms[step.getResult(0)] = slot;
+          if (stateIsTable[slotIdx])
+            stateTables[slot] = stateTables[committed[slotIdx]];
         }
         if (graph)
           graph->accesses.emplace_back(
               json::Object{{"op", isa<gf::WriteOp>(step) ? "write" : "read"},
-                           {"name", committed[access->second].substr(2)},
+                           {"name", stateNames[slotIdx]},
                            {"term", slot}});
       } else if (failed(compute(step))) {
         return failure();
       }
     }
-    auto values = cast<gf::YieldOp>(body.getTerminator()).getValues();
+    auto values = cast<gf::YieldOp>(bodyBlock.getTerminator()).getValues();
     for (auto use : rule.resultUses) {
       auto found = terms.find(values[use.getOrdinal()]);
       if (found == terms.end())
@@ -322,8 +831,15 @@ class StepEmitter {
   }
 
 public:
-  StepEmitter(ModuleOp package, llvm::raw_ostream &out, StepGraph *graph)
-      : hardware(package), out(out), graph(graph) {}
+  StepEmitter(ModuleOp package, llvm::raw_ostream &out, StepGraph *graph,
+              bool fourState, bool modular)
+      : hardware(package), out(out), graph(graph), fourState(fourState),
+        modular(modular), body(bodyText) {
+    if (graph) {
+      graph->fourState = fourState;
+      graph->modular = modular;
+    }
+  }
 
   LogicalResult emit(const gf::StructuredProgram &program) {
     const auto &d = program.definitions[program.rootIndex];
@@ -336,13 +852,31 @@ public:
       return module.emitOpError(
           "SMT requires one flat, implicitly clocked Rule without availability");
     const auto &plan = *d.clocked;
-    if (!plan.methods.empty() || !plan.fifos.empty() ||
-        !plan.memories.empty() || plan.rules.front().sampled)
+    if (!plan.methods.empty() || !plan.memories.empty() ||
+        plan.rules.front().sampled || (!modular && !plan.fifos.empty()))
       return module.emitOpError(
           "SMT does not handle resources, Methods or sampling");
 
-    out << "; Two-state GFIR: one successful step, no reset or discard\n"
-           "(set-logic QF_BV)\n";
+    for (auto [fifoIdx, fifo] : llvm::enumerate(plan.fifos)) {
+      if (!simple(fifo.instance.getSymName()) ||
+          !isa<ac::BitsType>(fifo.element))
+        return fifo.instance.emitOpError(
+            "modular SMT FIFO requires simple name and scalar Bits payload");
+      auto elemW = hardware.getPackedWidth(fifo.element, {}, fifo.instance);
+      if (failed(elemW))
+        return failure();
+      if (graph) {
+        graph->fifos.emplace_back(json::Object{
+            {"index", fifoIdx},
+            {"name", fifo.instance.getSymName().str()},
+            {"depth", fifo.depth},
+            {"latency", fifo.latency},
+            {"element_width", *elemW},
+            {"downstream_pop", fifo.downstreamPop},
+        });
+      }
+    }
+
     for (auto [index, input] :
          llvm::enumerate(module.getBody().front().getArguments())) {
       StringRef name =
@@ -355,31 +889,103 @@ public:
         return failure();
       inputNames.push_back(name.str());
       terms[input] = "i_" + name.str();
-      declare(terms[input], *width);
+      termWidths[input] = *width;
+      declareScalar(terms[input], *width, /*constrainFourState=*/true);
+      if (!fourState)
+        staticallyKnownTerms.insert(terms[input]);
+      recordLeafDigest(terms[input], "input", *width);
       if (graph)
         graph->node(terms[input], "input", *width);
     }
+
     for (auto var : plan.variables) {
-      auto literal = var.getInitial().getDefiningOp<ac::BitsConstant4Op>();
-      if (!simple(var.getSymName()) || !literal || var.getResetValue() ||
-          var->hasAttr("ac.payload_constraint") ||
-          literal.getPattern().find_first_not_of("01") != StringRef::npos)
+      if (!simple(var.getSymName()) || var.getResetValue() ||
+          var->hasAttr("ac.payload_constraint"))
         return var.emitOpError(
-            "SMT requires a simple scalar variable with a known constant4 initializer");
+            "SMT requires a simple state variable without custom reset");
       std::string name = var.getSymName().str();
+      if (auto tableType =
+              dyn_cast<ac::TableType>(var.getInitial().getType())) {
+        if (fourState || tableType.getShape().size() != 1 ||
+            !isa<ac::BitsType>(tableType.getElementType()))
+          return var.emitOpError(
+              "SMT Table requires two-state rank-1 scalar Bits elements");
+        auto splat = var.getInitial().getDefiningOp<ac::TableSplatOp>();
+        auto literal = splat
+                           ? splat.getInput().getDefiningOp<ac::BitsConstant4Op>()
+                           : ac::BitsConstant4Op();
+        if (!literal ||
+            literal.getPattern().find_first_not_of("01") != StringRef::npos)
+          return var.emitOpError(
+              "SMT Table requires a known constant4 table.splat initializer");
+        auto tableSize = hardware.getTableSize(tableType, {}, var);
+        auto elemW =
+            hardware.getPackedWidth(tableType.getElementType(), {}, var);
+        if (failed(tableSize) || failed(elemW) || *tableSize == 0)
+          return failure();
+        hasTables = true;
+        unsigned idxW =
+            std::max<unsigned>(1, llvm::Log2_64_Ceil(*tableSize));
+        TableMeta meta{name, *tableSize, idxW, *elemW};
+        stateNames.push_back(name);
+        stateIsTable.push_back(true);
+        committed.push_back("q_" + name);
+        stateTables[committed.back()] = meta;
+        for (StringRef prefix : {"q_", "n_", "init_"})
+          declareTable(prefix.str() + name, meta);
+        body << "(assert (= init_" << name << " ((as const (Array (_ BitVec "
+             << idxW << ") (_ BitVec " << *elemW << "))) #b"
+             << literal.getPattern() << ")))\n";
+        recordLeafDigest(committed.back(), "table_state", *elemW,
+                         std::to_string(*tableSize) + ":" +
+                             literal.getPattern().str());
+        if (graph) {
+          graph->tables[name] = json::Object{
+              {"size", *tableSize},
+              {"index_width", idxW},
+              {"element_width", *elemW},
+              {"init_bits", literal.getPattern().str()},
+          };
+          json::Object attrs;
+          attrs["size"] = *tableSize;
+          attrs["index_width"] = idxW;
+          graph->node(committed.back(), "table_state", *elemW, {},
+                      std::move(attrs));
+        }
+        continue;
+      }
+
+      auto literal = var.getInitial().getDefiningOp<ac::BitsConstant4Op>();
+      if (!literal || (!fourState && literal.getPattern().find_first_not_of(
+                                         "01") != StringRef::npos))
+        return var.emitOpError(
+            "SMT requires a simple scalar variable with a constant4 initializer");
+      uint64_t width = literal.getPattern().size();
       stateNames.push_back(name);
+      stateIsTable.push_back(false);
       committed.push_back("q_" + name);
-      for (StringRef prefix : {"q_", "n_", "init_"})
-        declare(prefix.str() + name, literal.getPattern().size());
-      equation("init_" + name, "#b" + literal.getPattern().str());
+      declareScalar("q_" + name, width, /*constrainFourState=*/true);
+      declareScalar("n_" + name, width, /*constrainFourState=*/false);
+      declareScalar("init_" + name, width, /*constrainFourState=*/false);
+      if (!fourState) {
+        body << "(assert (= init_" << name << " #b" << literal.getPattern()
+             << "))\n";
+        staticallyKnownTerms.insert("q_" + name);
+      } else {
+        auto planes = decodePattern4(literal.getPattern());
+        body << "(assert (= init_" << name << "_v #b" << planes.v << "))\n";
+        body << "(assert (= init_" << name << "_k #b" << planes.k << "))\n";
+        body << "(assert (= init_" << name << "_z #b" << planes.z << "))\n";
+      }
+      recordLeafDigest(committed.back(), "state", width,
+                       literal.getPattern().str());
       if (graph) {
-        graph->node(committed.back(), "state", literal.getPattern().size());
+        graph->node(committed.back(), "state", width);
         graph->init[name] = literal.getPattern().str();
       }
     }
+
     candidate = committed;
-    // Iterate the verified dependency schedule, never module text order.
-    // Direct Rule results (including early snapshots) are bound on Rule exit.
     for (unsigned node : d.order) {
       if (node == d.wires.size()) {
         if (failed(transaction(plan)))
@@ -388,20 +994,51 @@ public:
       }
       const auto &wire = d.wires[node];
       Value v = wire.endpoint.value;
-      if (!wire.endpoint.path.empty() || !isa<ac::BitsType>(v.getType()))
+      if (!wire.endpoint.path.empty())
+        return module.emitOpError("SMT requires scalar or rank-1 Table wires");
+      if (wire.state) {
+        if (!isa<ac::BitsType, ac::TableType>(v.getType()))
+          return module.emitOpError("unsupported SMT state wire type");
+        terms[v] = committed[*wire.state];
+        continue;
+      }
+      if (modular && wire.fifoQuery) {
+        const auto &fifo = plan.fifos[wire.fifoQuery->first];
+        StringRef qKind =
+            wire.fifoQuery->second == gf::StructuredFifoQuery::Ready
+                ? "ready"
+                : (wire.fifoQuery->second == gf::StructuredFifoQuery::Valid
+                       ? "valid"
+                       : "data");
+        std::string cutTerm =
+            ("i_fifo_" + fifo.instance.getSymName() + "_" + qKind).str();
+        if (!termDigests.contains(cutTerm)) {
+          declareScalar(cutTerm, wire.width, /*constrainFourState=*/true);
+          recordLeafDigest(cutTerm, "fifo_cut", wire.width);
+          if (graph)
+            graph->node(cutTerm, "fifo_cut", wire.width);
+        }
+        terms[v] = cutTerm;
+        continue;
+      }
+      if (!isa<ac::BitsType>(v.getType()))
         return module.emitOpError("SMT requires scalar Bits wires");
       if (isa<BlockArgument>(v) || wire.ruleResult)
         continue;
-      if (wire.state)
-        terms[v] = committed[*wire.state];
-      else if (failed(compute(*v.getDefiningOp())))
+      if (failed(compute(*v.getDefiningOp())))
         return failure();
     }
+
     for (auto [index, value] : llvm::enumerate(candidate)) {
-      equation("n_" + committed[index].substr(2), value);
+      if (stateIsTable[index])
+        body << "(assert (= n_" << stateNames[index] << " " << value << "))\n";
+      else
+        equationScalar("n_" + stateNames[index], value);
       if (graph)
-        graph->next[committed[index].substr(2)] = value;
+        graph->next[stateNames[index]] = value;
     }
+
+    llvm::StringMap<std::string> outputMap;
     for (const auto &result : d.outputs) {
       StringRef name =
           cast<StringAttr>(module.getOutputNames()[result.port.port]).getValue();
@@ -409,33 +1046,61 @@ public:
       auto found = terms.find(wire.endpoint.value);
       if (found == terms.end() || !simple(name))
         return module.emitOpError("unsupported SMT output");
-      declare("o_" + name.str(), wire.width);
-      equation("o_" + name.str(), found->second);
+      declareScalar("o_" + name.str(), wire.width,
+                    /*constrainFourState=*/false);
+      equationScalar("o_" + name.str(), found->second);
+      outputMap[name] = found->second;
       if (graph)
         graph->outputs[name.str()] = found->second;
     }
-    populateMetadata();
+
+    populateMetadata(outputMap);
+    out << "; Structured GFIR (" << (fourState ? "four-state" : "two-state")
+        << "): one successful step, no reset or discard\n"
+        << "(set-logic " << (hasTables ? "QF_ABV" : "QF_BV") << ")\n"
+        << body.str();
     return success();
   }
 };
 } // namespace
 
 int main(int argc, char **argv) {
-  bool exportGraph = argc == 4 && StringRef(argv[2]) == "--graph";
-  if (argc != 2 && !exportGraph) {
-    llvm::errs() << "usage: pycircuit-gfir-smt GFIR.mlir [--graph graph.json]\n";
+  auto usage = []() {
+    llvm::errs() << "usage: pycircuit-gfir-smt GFIR.mlir [--graph graph.json] "
+                    "[--four-state] [--modular]\n";
     return 2;
+  };
+  if (argc < 2)
+    return usage();
+  StringRef inputPath = argv[1];
+  std::optional<StringRef> graphPath;
+  bool fourState = false;
+  bool modular = false;
+  for (int i = 2; i < argc; ++i) {
+    StringRef arg = argv[i];
+    if (arg == "--graph") {
+      if (i + 1 >= argc || graphPath.has_value())
+        return usage();
+      graphPath = argv[++i];
+    } else if (arg == "--four-state") {
+      fourState = true;
+    } else if (arg == "--modular") {
+      modular = true;
+    } else {
+      return usage();
+    }
   }
-  if (exportGraph && (StringRef(argv[3]) == "-" ||
-                      llvm::sys::fs::equivalent(argv[1], argv[3]))) {
+  if (graphPath &&
+      (*graphPath == "-" || llvm::sys::fs::equivalent(inputPath, *graphPath))) {
     llvm::errs() << "graph must go to a separate file\n";
     return 2;
   }
+
   DialectRegistry dialects;
   dialects.insert<ac::ACIRDialect, gf::GFIRDialect>();
   MLIRContext context(dialects);
   context.loadAllAvailableDialects();
-  auto package = parseSourceFile<ModuleOp>(argv[1], &context);
+  auto package = parseSourceFile<ModuleOp>(inputPath, &context);
   if (!package || failed(mlir::verify(*package)))
     return 1;
   auto program = gf::analyzeStructured(*package);
@@ -444,11 +1109,12 @@ int main(int argc, char **argv) {
   std::string text;
   llvm::raw_string_ostream out(text);
   StepGraph graph;
-  if (failed(StepEmitter(*package, out, exportGraph ? &graph : nullptr)
+  if (failed(StepEmitter(*package, out, graphPath ? &graph : nullptr, fourState,
+                         modular)
                  .emit(*program)))
     return 1;
-  if (exportGraph) {
-    if (auto err = graph.write(argv[3])) {
+  if (graphPath) {
+    if (auto err = graph.write(*graphPath)) {
       llvm::logAllUnhandledErrors(std::move(err), llvm::errs(), "graph: ");
       return 1;
     }
