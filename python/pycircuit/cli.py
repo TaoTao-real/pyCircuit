@@ -187,7 +187,13 @@ def _cmd_spec_check(args: argparse.Namespace) -> int:
     from ._spec import check_spec
 
     try:
-        result = check_spec(args.source, args.ndf, args.output, args.before)
+        result = check_spec(
+            args.source,
+            args.ndf,
+            args.output,
+            args.before,
+            args.formal_evidence,
+        )
     except (OSError, ValueError, SyntaxError, subprocess.TimeoutExpired) as error:
         print(f"pycircuit spec-check: {error}", file=sys.stderr)
         return 1
@@ -217,6 +223,10 @@ def main(argv: list[str] | None = None) -> int:
     specification.add_argument(
         "--before",
         help="Distinct previous NDF project snapshot for native version diff",
+    )
+    specification.add_argument(
+        "--formal-evidence",
+        help="Optional pycircuit-formal-evidence-v1 JSON receipt for verification clauses",
     )
     specification.set_defaults(fn=_cmd_spec_check)
 
