@@ -17,6 +17,7 @@ from .ndf_evidence import (
     build_ndf_formal_evidence,
     validate_ndf_formal_evidence,
 )
+from .thermometer import verify_issue_queue_thermometer
 
 __all__ = [
     "AcyclicChannelLyapunovContract",
@@ -30,5 +31,6 @@ __all__ = [
     "export_run_stimulus",
     "render_lean4_certificate",
     "validate_ndf_formal_evidence",
+    "verify_issue_queue_thermometer",
     "verify_lean4_certificate",
 ]

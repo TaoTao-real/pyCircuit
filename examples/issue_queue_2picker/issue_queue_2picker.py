@@ -63,14 +63,11 @@ def IssueQueue2Picker(  # noqa: N802 - hardware module definition
         a2_2 = a1_3 if pop1 else a1_2
         a2_3 = Slot(valid=0, data=a1_3.data) if pop1 else a1_3
 
-        # Insert after both shifts, in the first invalid candidate slot.
+        # Insert after both shifts at the unique thermometer valid->invalid edge.
         en0 = push & ~a2_0.valid
-        pref1 = push & a2_0.valid
-        en1 = pref1 & ~a2_1.valid
-        pref2 = pref1 & a2_1.valid
-        en2 = pref2 & ~a2_2.valid
-        pref3 = pref2 & a2_2.valid
-        en3 = pref3 & ~a2_3.valid
+        en1 = push & a2_0.valid & ~a2_1.valid
+        en2 = push & a2_1.valid & ~a2_2.valid
+        en3 = push & a2_2.valid & ~a2_3.valid
 
         # Unconditional proposals preserve four-state merging under X controls.
         s0 = Slot(valid=a2_0.valid | en0, data=in_data if en0 else a2_0.data)
