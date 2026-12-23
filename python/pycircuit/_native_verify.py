@@ -23,6 +23,7 @@ _HELPERS: dict[str, tuple[str, str]] = {
     "design": ("pycircuit-link", "PYCIRCUIT_LINKER"),
     "emit": ("pycircuit-emit", "PYCIRCUIT_EMITTER"),
     "optimizer": ("pycircuit-opt", "PYCIRCUIT_OPT"),
+    "gfir-smt": ("pycircuit-gfir-smt", "PYCIRCUIT_GFIR_SMT"),
 }
 # Private pycircuit-link status; not exposed as a pycircuit CLI exit code.
 _SOURCE_UNIT_OWNER_MISMATCH_EXIT = 3
@@ -187,3 +188,27 @@ def verify_source_unit_owners(
         _owner_object(value["body"], "source unit body owner"),
         _owner_object(value["header"], "source unit header owner"),
     )
+
+
+def export_gfir_smt(
+    design_mlir: Path,
+    *,
+    graph_out: Path | None = None,
+    four_state: bool = False,
+    modular: bool = False,
+) -> str:
+    """Export one structured GFIR step to SMT-LIB2 via the native helper."""
+
+    helper = native_helper("gfir-smt")
+    command = [str(helper), str(design_mlir)]
+    if graph_out is not None:
+        command.extend(["--graph", str(graph_out)])
+    if four_state:
+        command.append("--four-state")
+    if modular:
+        command.append("--modular")
+    completed = subprocess.run(command, text=True, capture_output=True, check=False)
+    if completed.returncode != 0:
+        detail = _native_failure_detail(completed, fold=True)
+        raise _PublicationError(f"structured GFIR SMT export failed: {detail}")
+    return completed.stdout

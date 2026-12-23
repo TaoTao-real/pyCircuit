@@ -76,3 +76,29 @@ independent four-state gate; the compact system does not establish such coverage
 The closed system covers a regular-clock known-state trajectory. Full physical
 reset/held-clock scenarios remain with their independent module drivers;
 known-u16 source equivalence does not prove arbitrary X/Z-phase equivalence.
+
+## Proved four-state thermometer insertion reduction
+
+Combinational equivalence checkers cannot replace an $O(N)$ prefix insertion
+chain (`pref[k] & ~a2[k].valid`) with $O(1)$ adjacent edge detection
+(`push & a2[k - 1].valid & ~a2[k].valid`) unconditionally, because an
+unreachable holey state such as `s0.valid = 0, s1.valid = 1` produces divergent
+slot enables.
+
+`pycircuit.formal.verify_issue_queue_thermometer` proves over the exact
+`gfsim::FourState` `(value, known, z)` bit-plane semantics that:
+
+1. Under the Kleene truth order `0 < X < 1`, the monotone thermometer invariant
+   `s0.valid >= s1.valid >= ... >= s[N - 1].valid` (with `zMask == 0` on
+   committed valid bits) holds at all-zero reset and is preserved inductively
+   across arbitrary four-state `0/1/X/Z` control and payload inputs.
+2. On every state satisfying that invariant, `push & a2[k - 1].valid & ~a2[k].valid`
+   is `case_eq`-identical (`value`, `knownMask`, and `zMask`) to the $O(N)$
+   prefix chain for all outputs and next-state slots, including `Z` payload bits.
+
+On parameterized 32-bit-payload variants synthesized with `Yosys 0.69` and timed
+in `OpenROAD 26Q4-518` (`ASAP7 7nm SLVT TT`, pre-layout NLDM STA), replacing the
+serial prefix chain with the proved adjacent edge detector reduces minimum clock
+period by `36.71%` at `N = 16` (`3.24 -> 5.11 GHz`), `54.22%` at `N = 32`
+(`2.20 -> 4.81 GHz`), and `72.10%` at `N = 64` (`1.32 -> 4.72 GHz`, `15 -> 6`
+logic levels).

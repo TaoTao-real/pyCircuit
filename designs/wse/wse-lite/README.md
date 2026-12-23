@@ -223,6 +223,18 @@ python3 tools/schedule.py --shared workloads/ffn_allgather/workload.tsv > build/
 ./build/behavioral/wse-task --case workloads/ffn_allgather --calreg build/shared.tsv
 ```
 
+### 静态排程与形式化校验
+
+无需构建原生工具链，可直接用 [tools/verify_formal.py](tools/verify_formal.py) 对全部六套官方负载执行
+`routebits` 无环诱导树、`calreg.tsv` 窗口跳数对齐、同轮链路无碰撞及 32 位访存无冲突静态签收，
+并用 Z3 `QF_UFBV`（未解释 `Flit` 载荷抽象）证明 [Router](model/router.py) 多播扇出不丢包与 `5×8`
+网格通道依赖 DAG 无死锁：
+
+```bash
+python3 designs/wse/wse-lite/tools/verify_formal.py --all-workloads --prove-router
+pytest -q designs/wse/wse-lite/tests/test_wse_lite_formal.py
+```
+
 ## 三地址归约
 
 以节点 1 向节点 0 发送 256 B 为例，下面两行属于同一轮。第一行是发送任务，
