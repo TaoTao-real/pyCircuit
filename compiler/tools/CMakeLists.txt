@@ -55,3 +55,13 @@ target_link_libraries(pycircuit-opt PRIVATE
   MLIROptLib
   MLIRTransforms
 )
+
+# Structured single-transaction two-state symbolic and state-group exporter.
+add_executable(pycircuit-gfir-smt gfir-smt.cpp)
+target_link_libraries(pycircuit-gfir-smt PRIVATE
+  pycircuit_project_options
+  ACIRDialect
+  GFIRStructured
+  MLIRParser
+  MLIRSupport
+)

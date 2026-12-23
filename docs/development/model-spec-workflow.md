@@ -138,4 +138,12 @@ conformance claim. Review and any required approval follow
 [project governance](project-governance.md#independent-review); graph validity
 and a passing execution do not supply either.
 
+When parameterized formal contracts are verified through `pycircuit.formal`, pass
+`--formal-evidence formal-evidence.json` (`schema: "pycircuit-formal-evidence-v1"`)
+to `pycircuit spec-check` to validate and archive the receipt alongside the bound
+NDF index. Every obligation must be non-vacuous and `UNSAT`, and every bound
+clause must exist as an NDF `verification` node; partial clause coverage is
+recorded as `FORMAL_CONTRACTS_PARTIAL` rather than `FORMAL_CONTRACTS_VERIFIED`,
+and omitting `--formal-evidence` preserves `semantic_validation: "NOT_RUN"`.
+
 Candidate-bound checks are recorded in [validation results](model-spec-validation.md).
