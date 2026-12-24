@@ -37,12 +37,14 @@ __all__ = [
 __version__ = "6.1.0"
 
 
-def module(declaration=None, *, execution=None):
-    """Declare a hardware module, optionally a checked request/response model.
+def module(declaration=None, *, execution=None, contract=None):
+    """Declare a hardware module, optionally with execution or formal/NDF contract.
 
-    ``execution`` is literal compiler input, never an executed Python factory.
-    Its single-worker topology is checked by the native linker before a
-    functional projection can discard transport waiting.
+    ``execution`` and ``contract`` are literal compiler inputs, never executed
+    Python factories. ``execution`` is checked by the native linker before a
+    functional projection can discard transport waiting; ``contract`` binds
+    opt-in NDF specification clauses, stateful rewrite policies, and erased
+    formal assumptions/assertions.
     """
     raise RuntimeError("pyCircuit declarations require pycircuit compile")
 
@@ -52,12 +54,12 @@ def instance_ref(module, *path):
     raise RuntimeError("pyCircuit references require pycircuit compile")
 
 
-def rule(declaration=None, *, guard=None):
+def rule(declaration=None, *, guard=None, contract=None):
     """Declare automatic Module work, or a source-global Rule template."""
     raise RuntimeError("pyCircuit declarations require pycircuit compile")
 
 
-def method(declaration=None, *, guard=None):
+def method(declaration=None, *, guard=None, contract=None):
     """Declare an instance operation within its caller's Rule transaction."""
     raise RuntimeError("pyCircuit declarations require pycircuit compile")
 

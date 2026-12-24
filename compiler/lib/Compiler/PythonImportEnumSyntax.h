@@ -61,6 +61,7 @@ struct CapturedCallableSyntax {
   MarkerKind marker;
   AstNode guard;
   AstNode after;
+  AstNode contract;
 };
 
 /// Decode only the bound Rule/Method decorator and its guard lambda signature.

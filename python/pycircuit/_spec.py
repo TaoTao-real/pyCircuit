@@ -17,23 +17,146 @@ import subprocess
 import tokenize
 from pathlib import Path
 
+_ALLOWED_SPEC_CONTRACT_KEYS = frozenset(
+    {
+        "ndf_implements",
+        "ndf_verifies",
+        "ndf_options",
+        "rewrite_policy",
+        "assumes",
+        "ensures",
+        "invariants",
+        "notes",
+    }
+)
+_ALLOWED_SPEC_REWRITE_POLICIES = frozenset({"forbid", "lockstep", "elastic"})
 
-def _bindings(path: Path, root: Path) -> list[dict]:
+
+def _normalize_clause_list(raw: object, *, loc: str, key: str) -> list[str]:
+    if isinstance(raw, str) and raw:
+        return [raw]
+    if (
+        isinstance(raw, list | tuple)
+        and raw
+        and all(isinstance(x, str) and x for x in raw)
+    ):
+        return list(raw)
+    raise ValueError(f"{loc}: contract {key} requires a non-empty clause ID or list")
+
+
+def _bindings_and_contracts(path: Path, root: Path) -> tuple[list[dict], list[dict]]:
     text = path.read_text()
     lines = text.splitlines()
-    definitions = {}
+    rel_path = path.relative_to(root).as_posix()
+    file_sha = hashlib.sha256(text.encode()).hexdigest()
+    definitions: dict[int, str] = {}
+    contracts: list[dict] = []
+    raw_bindings: list[dict] = []
 
     def visit(node, parents=()):
         for child in ast.iter_child_nodes(node):
             names = parents
             if isinstance(child, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
                 names += (child.name,)
+                full_sym = ".".join(names)
                 start = min([child.lineno] + [d.lineno for d in child.decorator_list])
-                definitions[start] = ".".join(names)
+                definitions[start] = full_sym
+                for dec in child.decorator_list:
+                    if not isinstance(dec, ast.Call):
+                        continue
+                    target = dec.func
+                    dname = (
+                        target.attr
+                        if isinstance(target, ast.Attribute)
+                        else (target.id if isinstance(target, ast.Name) else "")
+                    )
+                    if dname not in ("module", "rule", "method"):
+                        continue
+                    for kw in dec.keywords:
+                        if kw.arg != "contract":
+                            continue
+                        if (
+                            isinstance(kw.value, ast.Constant)
+                            and kw.value.value is None
+                        ):
+                            continue
+                        loc = f"{path}:{kw.value.lineno}"
+                        try:
+                            parsed = ast.literal_eval(kw.value)
+                        except (ValueError, SyntaxError) as exc:
+                            raise ValueError(
+                                f"{loc}: contract must be a pure literal dict"
+                            ) from exc
+                        if not isinstance(parsed, dict):
+                            raise ValueError(f"{loc}: contract must be a dict")
+                        unknown = set(parsed) - _ALLOWED_SPEC_CONTRACT_KEYS
+                        if unknown:
+                            raise ValueError(
+                                f"{loc}: unsupported contract keys {sorted(unknown)}"
+                            )
+                        rp = parsed.get("rewrite_policy", "lockstep")
+                        if rp not in _ALLOWED_SPEC_REWRITE_POLICIES:
+                            raise ValueError(f"{loc}: invalid rewrite_policy {rp!r}")
+                        if "ndf_implements" in parsed:
+                            raw_bindings.append(
+                                {
+                                    "path": rel_path,
+                                    "symbol": full_sym,
+                                    "line": kw.value.lineno,
+                                    "role": "implements",
+                                    "targets": _normalize_clause_list(
+                                        parsed["ndf_implements"],
+                                        loc=loc,
+                                        key="ndf_implements",
+                                    ),
+                                    "sha256": file_sha,
+                                    "origin": "contract",
+                                }
+                            )
+                        if "ndf_verifies" in parsed:
+                            raw_bindings.append(
+                                {
+                                    "path": rel_path,
+                                    "symbol": full_sym,
+                                    "line": kw.value.lineno,
+                                    "role": "verifies",
+                                    "targets": _normalize_clause_list(
+                                        parsed["ndf_verifies"],
+                                        loc=loc,
+                                        key="ndf_verifies",
+                                    ),
+                                    "sha256": file_sha,
+                                    "origin": "contract",
+                                }
+                            )
+                        opt_targets = (
+                            _normalize_clause_list(
+                                parsed["ndf_options"], loc=loc, key="ndf_options"
+                            )
+                            if "ndf_options" in parsed
+                            else []
+                        )
+                        assumes = parsed.get("assumes", [])
+                        if isinstance(assumes, str):
+                            assumes = [assumes]
+                        contracts.append(
+                            {
+                                "path": rel_path,
+                                "symbol": full_sym,
+                                "line": kw.value.lineno,
+                                "decorator": dname,
+                                "rewrite_policy": rp,
+                                "ndf_options": opt_targets,
+                                "assumes": (
+                                    list(assumes)
+                                    if isinstance(assumes, list | tuple)
+                                    else []
+                                ),
+                            }
+                        )
             visit(child, names)
 
     visit(ast.parse(text, filename=str(path)))
-    result = []
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type != tokenize.COMMENT:
             continue
@@ -52,17 +175,34 @@ def _bindings(path: Path, root: Path) -> list[dict]:
             role, separator, targets = item.partition("=")
             if role not in ("implements", "verifies") or not separator or not targets:
                 raise ValueError(f"{path}:{token.start[0]}: invalid source NDF binding")
-            result.append(
+            raw_bindings.append(
                 {
-                    "path": path.relative_to(root).as_posix(),
+                    "path": rel_path,
                     "symbol": symbol,
                     "line": token.start[0],
                     "role": role,
                     "targets": targets.split(","),
-                    "sha256": hashlib.sha256(text.encode()).hexdigest(),
+                    "sha256": file_sha,
                 }
             )
-    return result
+
+    # Coalesce bindings sharing (path, symbol, role) so generated NDF anchor IDs stay unique.
+    merged: dict[tuple[str, str, str], dict] = {}
+    for b in raw_bindings:
+        k = (b["path"], b["symbol"], b["role"])
+        if k not in merged:
+            merged[k] = dict(b, targets=list(b["targets"]))
+        else:
+            existing = merged[k]["targets"]
+            for t in b["targets"]:
+                if t not in existing:
+                    existing.append(t)
+    return list(merged.values()), contracts
+
+
+def _bindings(path: Path, root: Path) -> list[dict]:
+    bindings, _ = _bindings_and_contracts(path, root)
+    return bindings
 
 
 def _ndf(
@@ -201,15 +341,47 @@ def check_spec(
         raise ValueError("source binding requires one owning NDF project")
     project = projects.pop()
     bindings = []
+    source_contracts = []
     for path in sorted(root.rglob("*.py")):
         if any(
             p.startswith(".") or p == "__pycache__"
             for p in path.relative_to(root).parts
         ):
             continue
-        bindings.extend(_bindings(path, root))
+        file_bindings, file_contracts = _bindings_and_contracts(path, root)
+        bindings.extend(file_bindings)
+        source_contracts.extend(file_contracts)
     if not bindings:
         raise ValueError("no implements/verifies source bindings")
+    contract_policies: dict[str, str] = {}
+    for c_entry in source_contracts:
+        c_entry["ndf_options"] = [
+            opt if opt.startswith("ndf://") else f"ndf://{project}/{opt}"
+            for opt in c_entry["ndf_options"]
+        ]
+        for opt_target in c_entry["ndf_options"]:
+            if opt_target not in nodes:
+                raise ValueError(
+                    f"{c_entry['path']}:{c_entry['line']}: unknown option clause {opt_target}"
+                )
+            if nodes[opt_target]["kind"] not in ("option", "decision"):
+                raise ValueError(
+                    f"{opt_target}: ndf_options requires an option or decision clause"
+                )
+        if c_entry["assumes"] and evidence_path is None:
+            raise ValueError(
+                f"{c_entry['path']}:{c_entry['line']}: contract assumes requires --formal-evidence"
+            )
+        base_sym = str(c_entry["symbol"]).split(".")[0]
+        if c_entry["rewrite_policy"] == "forbid":
+            contract_policies[str(c_entry["symbol"])] = "forbid"
+            contract_policies[base_sym] = "forbid"
+            contract_policies[str(c_entry["path"])] = "forbid"
+        else:
+            contract_policies.setdefault(
+                str(c_entry["symbol"]), str(c_entry["rewrite_policy"])
+            )
+            contract_policies.setdefault(base_sym, str(c_entry["rewrite_policy"]))
     for binding in bindings:
         binding["targets"] = [
             target if target.startswith("ndf://") else f"ndf://{project}/{target}"
@@ -386,10 +558,13 @@ def check_spec(
             evidence_payload,
             project=project,
             known_verification_clauses=verification,
+            contract_policies=contract_policies,
         )
         shutil.copyfile(evidence_path, destination / "formal-evidence.json")
         report["semantic_validation"] = formal_summary["semantic_status"]
         report["formal_evidence"] = formal_summary
+    if source_contracts:
+        report["contracts"] = source_contracts
     report.update(
         status="PASS",
         scope="NDF syntax, clause identity and Python definition binding; not behavioral conformance",

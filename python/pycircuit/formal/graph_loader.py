@@ -6,7 +6,7 @@ import ast
 import hashlib
 import json
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -54,6 +54,78 @@ class SourceSpanRecord:
 
 
 @dataclass(frozen=True)
+class FourStateTableVec:
+    """Three-plane four-state Z3 Table with eager read-over-write Kleene AST."""
+
+    size: int
+    index_width: int
+    element_width: int
+    value: object
+    known: object
+    z: object
+    kind: str = "leaf"
+    const_elem: FourStateVec | None = None
+    store_op: tuple[FourStateTableVec, FourStateVec, FourStateVec] | None = None
+    select_op: tuple[FourStateVec, FourStateTableVec, FourStateTableVec] | None = None
+
+    def read_known_inbounds(self, z3: ModuleType, norm_idx_bv: object) -> FourStateVec:
+        """Evaluate 4-state slot at in-bounds `index_width`-bit `norm_idx_bv` without `Store`/`K`."""
+
+        if self.kind == "const":
+            assert self.const_elem is not None
+            return self.const_elem
+        if self.kind == "store":
+            assert self.store_op is not None
+            base, st_idx, st_val = self.store_op
+            idx_ones = z3.BitVecVal((1 << st_idx.width) - 1, st_idx.width)
+            st_idx_known = st_idx.known == idx_ones
+            cmp_w = max(st_idx.width, self.index_width + 1)
+            st_in_b = z3.ULT(
+                _resize_bv(z3, st_idx.value, cmp_w),
+                z3.BitVecVal(self.size, cmp_w),
+            )
+            st_norm = _resize_bv(z3, st_idx.value, self.index_width)
+            hit = z3.And(st_in_b, norm_idx_bv == st_norm)
+            base_elem = base.read_known_inbounds(z3, norm_idx_bv)
+            clean_z = st_val.z & ~st_val.known  # type: ignore[operator]
+            zeros_e = z3.BitVecVal(0, self.element_width)
+            return FourStateVec(
+                width=self.element_width,
+                value=z3.If(
+                    st_idx_known,
+                    z3.If(hit, st_val.value, base_elem.value),
+                    zeros_e,
+                ),
+                known=z3.If(
+                    st_idx_known,
+                    z3.If(hit, st_val.known, base_elem.known),
+                    zeros_e,
+                ),
+                z=z3.If(
+                    st_idx_known,
+                    z3.If(hit, clean_z, base_elem.z),
+                    zeros_e,
+                ),
+            )
+        if self.kind == "select":
+            assert self.select_op is not None
+            cond_fs, t_tbl, f_tbl = self.select_op
+            return _fs_select(
+                z3,
+                cond_fs,
+                t_tbl.read_known_inbounds(z3, norm_idx_bv),
+                f_tbl.read_known_inbounds(z3, norm_idx_bv),
+            )
+        raw_k = z3.Select(self.known, norm_idx_bv)
+        return FourStateVec(
+            width=self.element_width,
+            value=z3.Select(self.value, norm_idx_bv),
+            known=raw_k,
+            z=z3.Select(self.z, norm_idx_bv) & ~raw_k,
+        )
+
+
+@dataclass(frozen=True)
 class Z3StepEncoding:
     """Compiled Z3 symbolic transition step derived from a ``GfirStepGraph``."""
 
@@ -66,6 +138,68 @@ class Z3StepEncoding:
     outputs: dict[str, object]
     well_formed: tuple[object, ...]
     terms: dict[str, object]
+
+
+def _compute_transitive_cone_digests(
+    *,
+    nodes: Mapping[str, Mapping[str, object]],
+    tables: Mapping[str, Mapping[str, object]],
+    init: Mapping[str, str],
+    next_map: Mapping[str, str],
+    outputs: Mapping[str, str],
+    cone_digests: Mapping[str, str],
+    four_state: bool,
+) -> dict[str, str]:
+    """Compute cross-cycle state-closure Merkle digests for every state and output."""
+
+    committed_to_state = {
+        f"q_{st}": st for st in set(init) | set(tables) | set(next_map)
+    }
+
+    def closure_for_root(key: str, root_term: str) -> str:
+        visited: set[str] = set()
+        closure_states: set[str] = set()
+        stack = [root_term]
+        while stack:
+            curr = stack.pop()
+            if curr in visited:
+                continue
+            visited.add(curr)
+            st = committed_to_state.get(curr)
+            if st is not None:
+                closure_states.add(st)
+                nxt = next_map.get(st)
+                if nxt is not None:
+                    stack.append(nxt)
+            nmeta = nodes.get(curr)
+            if isinstance(nmeta, Mapping):
+                raw_args = nmeta.get("args", [])
+                if isinstance(raw_args, list):
+                    for arg in raw_args:
+                        if isinstance(arg, str):
+                            stack.append(arg)
+        mode = "tmode:4state|" if four_state else "tmode:2state|"
+        root_d = cone_digests.get(key, _sha256_hex(root_term))
+        parts = [f"{mode}{key}={root_d}"]
+        for st in sorted(closure_states):
+            if st in tables:
+                tmeta = tables[st]
+                init_tag = (
+                    f"tbl:{tmeta.get('size')}:{tmeta.get('element_width')}:"
+                    f"{tmeta.get('init_bits', '')}"
+                )
+            else:
+                init_tag = f"reg:{init.get(st, '')}"
+            st_cone = cone_digests.get(f"state:{st}", "")
+            parts.append(f"dep:{st}:{init_tag}:{st_cone}")
+        return _sha256_hex("|".join(parts))
+
+    out: dict[str, str] = {}
+    for st, nxt in sorted(next_map.items()):
+        out[f"state:{st}"] = closure_for_root(f"state:{st}", nxt)
+    for ok, ot in sorted(outputs.items()):
+        out[f"output:{ok}"] = closure_for_root(f"output:{ok}", ot)
+    return out
 
 
 @dataclass(frozen=True)
@@ -87,6 +221,8 @@ class GfirStepGraph:
     source_spans: dict[str, SourceSpanRecord]
     four_state: bool = False
     modular: bool = False
+    transitive_cone_digests: dict[str, str] = field(default_factory=dict)
+    contracts: dict[str, dict[str, object]] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -94,6 +230,8 @@ class GfirStepGraph:
             "modular": self.modular,
             "subgraph_digest": self.subgraph_digest,
             "cone_digests": dict(self.cone_digests),
+            "transitive_cone_digests": dict(self.transitive_cone_digests),
+            "contracts": dict(self.contracts),
             "nodes": dict(self.nodes),
             "tables": dict(self.tables),
             "fifos": list(self.fifos),
@@ -106,6 +244,33 @@ class GfirStepGraph:
             "bit_slice_symmetric_inputs": list(self.bit_slice_symmetric_inputs),
             "source_spans": {k: v.to_dict() for k, v in self.source_spans.items()},
         }
+
+    def transitive_digest_for(self, targets: str | Sequence[str] | None = None) -> str:
+        """Return a deterministic cross-cycle transitive state-closure digest for ``targets``."""
+
+        tmap = self.transitive_cone_digests or _compute_transitive_cone_digests(
+            nodes=self.nodes,
+            tables=self.tables,
+            init=self.init,
+            next_map=self.next_map,
+            outputs=self.outputs,
+            cone_digests=self.cone_digests,
+            four_state=self.four_state,
+        )
+        if not targets:
+            items = sorted(tmap.items())
+        else:
+            target_iter = [targets] if isinstance(targets, str) else list(targets)
+            keys: list[str] = []
+            for t in target_iter:
+                if t in tmap:
+                    keys.append(t)
+                elif f"state:{t}" in tmap:
+                    keys.append(f"state:{t}")
+                elif f"output:{t}" in tmap:
+                    keys.append(f"output:{t}")
+            items = [(k, tmap[k]) for k in sorted(set(keys))]
+        return _sha256_hex("|".join(f"{k}={v}" for k, v in items))
 
     def cone_of_influence(self, targets: Sequence[str]) -> list[str]:
         """Return ordered SSA node IDs in the backward cone of ``targets``."""
@@ -169,12 +334,12 @@ class GfirStepGraph:
         *,
         four_state: bool = False,
         bit_slice_width: int | None = None,
+        state_symbol_prefix: str = "",
+        prefixed_states: set[str] | None = None,
     ) -> Z3StepEncoding:
         """Compile this ``GfirStepGraph`` into Z3 2-state/Array or 4-state equations."""
 
         z3 = _load_z3()
-        if four_state and self.tables:
-            raise ValueError("four_state Z3 encoding does not support Table arrays")
 
         slice_terms: set[str] = set()
         if bit_slice_width is not None:
@@ -188,9 +353,22 @@ class GfirStepGraph:
                     continue
                 if op == "input" and nid in sym_in:
                     slice_terms.add(nid)
-                elif op in ("state", "select", "not", "and", "or", "xor"):
+                elif op in (
+                    "state",
+                    "table_state",
+                    "select",
+                    "table_select",
+                    "table_read",
+                    "table_store",
+                    "not",
+                    "and",
+                    "or",
+                    "xor",
+                ):
                     slice_terms.add(nid)
-                elif op == "const" and len(set(str(meta.get("bits", "")))) <= 1:
+                elif op in ("const", "table_const") and (
+                    len(set(str(meta.get("bits", "")))) <= 1
+                ):
                     slice_terms.add(nid)
 
             # Co-inductive unification: keep only bit-slice-homomorphic cones.
@@ -202,11 +380,33 @@ class GfirStepGraph:
                     op = str(meta["op"])
                     raw_args = meta.get("args", [])
                     args = [str(a) for a in raw_args]  # type: ignore[union-attr]
-                    if op == "select":
+                    if op in ("select", "table_select"):
                         if args[0] in slice_terms:
                             slice_terms.remove(args[0])
                             changed = True
-                        group = (nid, args[1], args[2])
+                        group: tuple[str, ...] = (nid, args[1], args[2])
+                        if any(g in slice_terms for g in group) and not all(
+                            g in slice_terms for g in group
+                        ):
+                            for g in group:
+                                slice_terms.discard(g)
+                            changed = True
+                    elif op == "table_read":
+                        if args[1] in slice_terms:
+                            slice_terms.remove(args[1])
+                            changed = True
+                        group = (nid, args[0])
+                        if any(g in slice_terms for g in group) and not all(
+                            g in slice_terms for g in group
+                        ):
+                            for g in group:
+                                slice_terms.discard(g)
+                            changed = True
+                    elif op == "table_store":
+                        if args[1] in slice_terms:
+                            slice_terms.remove(args[1])
+                            changed = True
+                        group = (nid, args[0], args[2])
                         if any(g in slice_terms for g in group) and not all(
                             g in slice_terms for g in group
                         ):
@@ -264,23 +464,43 @@ class GfirStepGraph:
                     inputs[port] = bv
             elif op == "state":
                 st = nid.removeprefix("q_")
+                use_pfx = prefixed_states is None or st in prefixed_states
+                sym_name = f"{state_symbol_prefix}{nid}" if use_pfx else nid
                 if four_state:
-                    fs_val, fs_ok = _fs_sym(z3, nid, w)
+                    fs_val, fs_ok = _fs_sym(z3, sym_name, w)
                     terms[nid] = fs_val
                     states[st] = fs_val
                     well_formed.append(fs_ok)
                 else:
-                    bv = z3.BitVec(nid, w)
+                    bv = z3.BitVec(sym_name, w)
                     terms[nid] = bv
                     states[st] = bv
             elif op == "table_state":
                 st = nid.removeprefix("q_")
+                use_pfx = prefixed_states is None or st in prefixed_states
+                sym_name = f"{state_symbol_prefix}{nid}" if use_pfx else nid
                 tinfo = self.tables[st]
+                tsize = int(tinfo["size"])  # type: ignore[arg-type]
                 idx_w = int(tinfo["index_width"])  # type: ignore[arg-type]
-                elem_w = int(tinfo["element_width"])  # type: ignore[arg-type]
-                arr = z3.Array(nid, z3.BitVecSort(idx_w), z3.BitVecSort(elem_w))
-                terms[nid] = arr
-                tables[st] = arr
+                elem_w = eff_width(nid, int(tinfo["element_width"]))  # type: ignore[arg-type]
+                idx_sort = z3.BitVecSort(idx_w)
+                elem_sort = z3.BitVecSort(elem_w)
+                if four_state:
+                    fs_tbl = FourStateTableVec(
+                        size=tsize,
+                        index_width=idx_w,
+                        element_width=elem_w,
+                        value=z3.Array(f"{sym_name}_v", idx_sort, elem_sort),
+                        known=z3.Array(f"{sym_name}_k", idx_sort, elem_sort),
+                        z=z3.Array(f"{sym_name}_z", idx_sort, elem_sort),
+                        kind="leaf",
+                    )
+                    terms[nid] = fs_tbl
+                    tables[st] = fs_tbl
+                else:
+                    arr = z3.Array(sym_name, idx_sort, elem_sort)
+                    terms[nid] = arr
+                    tables[st] = arr
 
         for nid in self.order:
             meta = self.nodes[nid]
@@ -288,7 +508,9 @@ class GfirStepGraph:
             w = eff_width(nid, int(meta["width"]))  # type: ignore[arg-type]
             args = [str(a) for a in meta.get("args", [])]  # type: ignore[union-attr]
             if four_state:
-                terms[nid] = _eval_node_four_state(z3, op, w, meta, args, terms)
+                terms[nid] = _eval_node_four_state(
+                    z3, op, w, meta, args, terms, self.tables
+                )
             else:
                 terms[nid] = _eval_node_two_state(
                     z3, op, w, meta, args, terms, self.tables
@@ -350,8 +572,11 @@ def _eval_node_two_state(
     tables: Mapping[str, Mapping[str, object]],
 ) -> object:
     if op == "const":
-        bits = str(meta["bits"])[-width:]
-        return z3.BitVecVal(int(bits, 2), width)
+        bits = str(meta["bits"])[-width:].rjust(width, "0")
+        clean_bits = "".join("1" if ch == "1" else "0" for ch in bits)
+        return z3.BitVecVal(int(clean_bits, 2), width)
+    if op == "is_known":
+        return z3.BitVecVal(1, 1)
     if op == "not":
         return ~terms[args[0]]  # type: ignore[operator]
     if op == "and":
@@ -417,6 +642,14 @@ def _eval_node_two_state(
         if mode == "sext":
             return z3.SignExt(width - src_w, src)
         return z3.ZeroExt(width - src_w, src)
+    if op == "table_const":
+        tname = str(meta["table"])
+        tinfo = tables[tname]
+        idx_w = int(tinfo["index_width"])  # type: ignore[arg-type]
+        elem_w = int(tinfo["element_width"])  # type: ignore[arg-type]
+        bits = str(meta.get("bits", "0" * elem_w))[-elem_w:]
+        clean_bits = "".join("1" if ch == "1" else "0" for ch in bits)
+        return z3.K(z3.BitVecSort(idx_w), z3.BitVecVal(int(clean_bits, 2), elem_w))
     if op == "table_read":
         arr = terms[args[0]]
         idx_w = int(arr.domain().size())  # type: ignore[attr-defined]
@@ -437,6 +670,25 @@ def _eval_node_two_state(
     raise ValueError(f"unsupported two-state GfirStepGraph opcode: {op}")
 
 
+def _decode_pattern4_ints(bits: str, width: int) -> tuple[int, int, int]:
+    sliced = bits[-width:].rjust(width, "0")
+    v_int = 0
+    k_int = 0
+    z_int = 0
+    for ch in sliced.lower():
+        v_int <<= 1
+        k_int <<= 1
+        z_int <<= 1
+        if ch == "0":
+            k_int |= 1
+        elif ch == "1":
+            v_int |= 1
+            k_int |= 1
+        elif ch == "z":
+            z_int |= 1
+    return v_int, k_int, z_int
+
+
 def _eval_node_four_state(
     z3: ModuleType,
     op: str,
@@ -444,23 +696,11 @@ def _eval_node_four_state(
     meta: Mapping[str, object],
     args: list[str],
     terms: Mapping[str, object],
-) -> FourStateVec:
+    tables: Mapping[str, Mapping[str, object]] | None = None,
+) -> FourStateVec | FourStateTableVec:
     if op == "const":
         bits = str(meta["bits"])[-width:]
-        v_int = 0
-        k_int = 0
-        z_int = 0
-        for ch in bits:
-            v_int <<= 1
-            k_int <<= 1
-            z_int <<= 1
-            if ch == "0":
-                k_int |= 1
-            elif ch == "1":
-                v_int |= 1
-                k_int |= 1
-            elif ch == "z":
-                z_int |= 1
+        v_int, k_int, z_int = _decode_pattern4_ints(bits, width)
         return FourStateVec(
             width=width,
             value=z3.BitVecVal(v_int, width),
@@ -632,6 +872,89 @@ def _eval_node_four_state(
             known=z3.If(amt_k, sh_k, zeros_w),
             z=z3.If(amt_k, sh_z, zeros_w),
         )
+    if op == "is_known":
+        src_k: FourStateVec = terms[args[0]]  # type: ignore[assignment]
+        ones_k = z3.BitVecVal((1 << src_k.width) - 1, src_k.width)
+        return FourStateVec(
+            width=1,
+            value=z3.If(src_k.known == ones_k, z3.BitVecVal(1, 1), z3.BitVecVal(0, 1)),
+            known=z3.BitVecVal(1, 1),
+            z=z3.BitVecVal(0, 1),
+        )
+    if op == "table_const":
+        tbl_map = tables or {}
+        tname = str(meta["table"])
+        tinfo = tbl_map[tname]
+        tsize = int(tinfo["size"])  # type: ignore[arg-type]
+        idx_w = int(tinfo["index_width"])  # type: ignore[arg-type]
+        elem_w = width
+        bits = str(meta.get("bits", "0" * elem_w))
+        v_i, k_i, z_i = _decode_pattern4_ints(bits, elem_w)
+        c_elem = FourStateVec(
+            width=elem_w,
+            value=z3.BitVecVal(v_i, elem_w),
+            known=z3.BitVecVal(k_i, elem_w),
+            z=z3.BitVecVal(z_i, elem_w),
+        )
+        return FourStateTableVec(
+            size=tsize,
+            index_width=idx_w,
+            element_width=elem_w,
+            value=None,
+            known=None,
+            z=None,
+            kind="const",
+            const_elem=c_elem,
+        )
+    if op == "table_read":
+        tbl: FourStateTableVec = terms[args[0]]  # type: ignore[assignment]
+        idx_fs: FourStateVec = terms[args[1]]  # type: ignore[assignment]
+        idx_ones = z3.BitVecVal((1 << idx_fs.width) - 1, idx_fs.width)
+        cmp_w = max(idx_fs.width, tbl.index_width + 1)
+        ok_read = z3.And(
+            idx_fs.known == idx_ones,
+            z3.ULT(
+                _resize_bv(z3, idx_fs.value, cmp_w),
+                z3.BitVecVal(tbl.size, cmp_w),
+            ),
+        )
+        norm_idx = _resize_bv(z3, idx_fs.value, tbl.index_width)
+        zeros_e = z3.BitVecVal(0, tbl.element_width)
+        slot_elem = tbl.read_known_inbounds(z3, norm_idx)
+        return FourStateVec(
+            width=tbl.element_width,
+            value=z3.If(ok_read, slot_elem.value, zeros_e),
+            known=z3.If(ok_read, slot_elem.known, zeros_e),
+            z=z3.If(ok_read, slot_elem.z, zeros_e),
+        )
+    if op == "table_store":
+        tbl = terms[args[0]]  # type: ignore[assignment]
+        idx_fs = terms[args[1]]  # type: ignore[assignment]
+        val_fs: FourStateVec = terms[args[2]]  # type: ignore[assignment]
+        return FourStateTableVec(
+            size=tbl.size,
+            index_width=tbl.index_width,
+            element_width=tbl.element_width,
+            value=tbl.value,
+            known=tbl.known,
+            z=tbl.z,
+            kind="store",
+            store_op=(tbl, idx_fs, val_fs),
+        )
+    if op == "table_select":
+        cond_fs: FourStateVec = terms[args[0]]  # type: ignore[assignment]
+        t_tbl: FourStateTableVec = terms[args[1]]  # type: ignore[assignment]
+        f_tbl: FourStateTableVec = terms[args[2]]  # type: ignore[assignment]
+        return FourStateTableVec(
+            size=t_tbl.size,
+            index_width=t_tbl.index_width,
+            element_width=t_tbl.element_width,
+            value=f_tbl.value,
+            known=f_tbl.known,
+            z=f_tbl.z,
+            kind="select",
+            select_op=(cond_fs, t_tbl, f_tbl),
+        )
     raise ValueError(f"unsupported four-state GfirStepGraph opcode: {op}")
 
 
@@ -691,13 +1014,39 @@ def load_gfir_step_graph(
         digest = _sha256_hex(json.dumps(payload.get("next", {}), sort_keys=True))
 
     p_any: dict[str, Any] = dict(payload)
+    nodes_d = {str(k): dict(v) for k, v in p_any["nodes"].items()}
+    tables_d = {str(k): dict(v) for k, v in p_any.get("tables", {}).items()}
+    init_d = {str(k): str(v) for k, v in p_any.get("init", {}).items()}
+    next_d = {str(k): str(v) for k, v in p_any.get("next", {}).items()}
+    out_d = {str(k): str(v) for k, v in p_any.get("outputs", {}).items()}
+    is_4s = bool(p_any.get("four_state", False))
+    raw_tcones = p_any.get("transitive_cone_digests", {})
+    tcones = (
+        {str(k): str(v) for k, v in raw_tcones.items()}
+        if isinstance(raw_tcones, dict) and raw_tcones
+        else _compute_transitive_cone_digests(
+            nodes=nodes_d,
+            tables=tables_d,
+            init=init_d,
+            next_map=next_d,
+            outputs=out_d,
+            cone_digests=cones,
+            four_state=is_4s,
+        )
+    )
+    raw_contracts = p_any.get("contracts", {})
+    contracts_d = (
+        {str(k): dict(v) for k, v in raw_contracts.items() if isinstance(v, Mapping)}
+        if isinstance(raw_contracts, Mapping)
+        else {}
+    )
     return GfirStepGraph(
-        nodes={str(k): dict(v) for k, v in p_any["nodes"].items()},
-        tables={str(k): dict(v) for k, v in p_any.get("tables", {}).items()},
+        nodes=nodes_d,
+        tables=tables_d,
         fifos=tuple(dict(x) for x in p_any.get("fifos", [])),
-        init={str(k): str(v) for k, v in p_any.get("init", {}).items()},
-        next_map={str(k): str(v) for k, v in p_any.get("next", {}).items()},
-        outputs={str(k): str(v) for k, v in p_any.get("outputs", {}).items()},
+        init=init_d,
+        next_map=next_d,
+        outputs=out_d,
         order=tuple(str(x) for x in p_any.get("order", [])),
         state_groups=groups,
         payload_only_inputs=tuple(str(x) for x in p_any.get("payload_only_inputs", [])),
@@ -707,8 +1056,10 @@ def load_gfir_step_graph(
         subgraph_digest=digest,
         cone_digests=cones,
         source_spans=spans,
-        four_state=bool(p_any.get("four_state", False)),
+        four_state=is_4s,
         modular=bool(p_any.get("modular", False)),
+        transitive_cone_digests=tcones,
+        contracts=contracts_d,
     )
 
 
@@ -725,13 +1076,26 @@ class _ScalarType:
 @dataclass(frozen=True)
 class _StructDef:
     name: str
-    fields: tuple[tuple[str, _HwType], ...]
+    fields: tuple[tuple[str, _HwType, int], ...]
+
+    @property
+    def packed_width(self) -> int:
+        total = 0
+        for _, ftype, _ in self.fields:
+            if isinstance(ftype, _ScalarType):
+                total += ftype.width
+            elif isinstance(ftype, _StructDef):
+                total += ftype.packed_width
+            else:
+                raise ValueError("Table cannot appear inside Struct")
+        return total
 
 
 @dataclass(frozen=True)
 class _TableDef:
     element_width: int
     size: int
+    element_struct: _StructDef | None = None
 
     @property
     def index_width(self) -> int:
@@ -789,6 +1153,9 @@ class _AstGraphBuilder:
         self.cross_bit: set[str] = set()
         self.select_edges: list[tuple[str, str, str]] = []
         self.bitwise_edges: list[tuple[str, tuple[str, ...]]] = []
+        self.contracts: dict[str, dict[str, object]] = {}
+        self.methods: dict[str, ast.FunctionDef] = {}
+        self.state_types_ref: dict[str, _HwType] = {}
         self.serial = 0
 
     def _span(self, node: ast.AST) -> SourceSpanRecord:
@@ -830,9 +1197,17 @@ class _AstGraphBuilder:
                 except ValueError:
                     elem_t = self.resolve_type(first_elt)
                     sz = self._eval_static_int(second_elt)
-                if not isinstance(elem_t, _ScalarType):
-                    raise ValueError("captured ac.table element must be scalar Bits")
-                return _TableDef(element_width=elem_t.width, size=sz)
+                if isinstance(elem_t, _ScalarType):
+                    return _TableDef(element_width=elem_t.width, size=sz)
+                if isinstance(elem_t, _StructDef):
+                    return _TableDef(
+                        element_width=elem_t.packed_width,
+                        size=sz,
+                        element_struct=elem_t,
+                    )
+                raise ValueError(
+                    "captured ac.table element must be scalar Bits or Struct"
+                )
         raise ValueError(f"unsupported hardware type annotation: {ast.dump(ann)}")
 
     def _eval_static_int(self, node: ast.AST) -> int:
@@ -919,15 +1294,27 @@ class _AstGraphBuilder:
         if isinstance(hw_type, _StructDef):
             fields = {
                 fname: self._bind_input(f"{prefix}_{fname}", ftype, ast_node)
-                for fname, ftype in hw_type.fields
+                for fname, ftype, _ in hw_type.fields
             }
             return _StructTerm(hw_type, fields)
         raise ValueError("module input ports cannot be Tables")
 
-    def _bind_state(self, prefix: str, hw_type: _HwType, ast_node: ast.AST) -> _HwTerm:
+    def _bind_state(
+        self,
+        prefix: str,
+        hw_type: _HwType,
+        ast_node: ast.AST,
+        *,
+        init_bits_override: str | None = None,
+        init_int: int = 0,
+    ) -> _HwTerm:
         if isinstance(hw_type, _ScalarType):
             tid = f"q_{prefix}"
-            bits = "0" * hw_type.width
+            if init_bits_override is not None:
+                bits = init_bits_override[-hw_type.width :].rjust(hw_type.width, "0")
+            else:
+                masked = init_int & ((1 << hw_type.width) - 1)
+                bits = f"{masked:0{hw_type.width}b}"
             self.state_names.append(prefix)
             self.state_committed[prefix] = tid
             self.state_candidate[prefix] = tid
@@ -938,13 +1325,24 @@ class _AstGraphBuilder:
             return _ScalarTerm(tid, hw_type.width)
         if isinstance(hw_type, _StructDef):
             fields = {
-                fname: self._bind_state(f"{prefix}_{fname}", ftype, ast_node)
-                for fname, ftype in hw_type.fields
+                fname: self._bind_state(
+                    f"{prefix}_{fname}",
+                    ftype,
+                    ast_node,
+                    init_int=fdefault if init_int == 0 else 0,
+                )
+                for fname, ftype, fdefault in hw_type.fields
             }
             return _StructTerm(hw_type, fields)
         if isinstance(hw_type, _TableDef):
             tid = f"q_{prefix}"
-            bits = "0" * hw_type.element_width
+            if init_bits_override is not None:
+                bits = init_bits_override[-hw_type.element_width :].rjust(
+                    hw_type.element_width, "0"
+                )
+            else:
+                masked = init_int & ((1 << hw_type.element_width) - 1)
+                bits = f"{masked:0{hw_type.element_width}b}"
             self.state_names.append(prefix)
             self.state_committed[prefix] = tid
             self.state_candidate[prefix] = tid
@@ -968,6 +1366,61 @@ class _AstGraphBuilder:
             return _TableTerm(prefix, hw_type, tid)
         raise AssertionError("unreachable")
 
+    def _pack_hw_to_scalar(
+        self, val: _HwTerm | int, hw_type: _HwType, ast_node: ast.AST
+    ) -> _ScalarTerm:
+        if isinstance(hw_type, _ScalarType):
+            return self._coerce_scalar(val, hw_type.width, ast_node)
+        if isinstance(hw_type, _StructDef):
+            if isinstance(val, int):
+                return self._const_term(val, hw_type.packed_width, ast_node)
+            if not isinstance(val, _StructTerm) or val.struct_def.name != hw_type.name:
+                raise ValueError(f"expected struct {hw_type.name} for packing")
+            parts = [
+                self._pack_hw_to_scalar(val.fields[fname], ftype, ast_node)
+                for fname, ftype, _ in hw_type.fields
+            ]
+            if len(parts) == 1:
+                return parts[0]
+            msb_first = list(reversed(parts))
+            return self._emit_op(
+                "concat",
+                hw_type.packed_width,
+                [p.term for p in msb_first],
+                ast_node,
+            )
+        raise ValueError("cannot pack Table into scalar Bits")
+
+    def _unpack_scalar_to_hw(
+        self, scalar: _ScalarTerm, hw_type: _HwType, ast_node: ast.AST
+    ) -> _HwTerm:
+        if isinstance(hw_type, _ScalarType):
+            return self._coerce_scalar(scalar, hw_type.width, ast_node)
+        if isinstance(hw_type, _StructDef):
+            fields: dict[str, _HwTerm] = {}
+            offset = 0
+            for fname, ftype, _ in hw_type.fields:
+                fw = (
+                    ftype.width
+                    if isinstance(ftype, _ScalarType)
+                    else (ftype.packed_width if isinstance(ftype, _StructDef) else 0)
+                )
+                if offset == 0 and fw == scalar.width:
+                    sub_s = scalar
+                else:
+                    sub_s = self._emit_op(
+                        "extract",
+                        fw,
+                        [scalar.term],
+                        ast_node,
+                        attrs={"low": offset},
+                        extra_digest=str(offset),
+                    )
+                fields[fname] = self._unpack_scalar_to_hw(sub_s, ftype, ast_node)
+                offset += fw
+            return _StructTerm(hw_type, fields)
+        raise ValueError("cannot unpack scalar Bits into Table")
+
     def _read_state_snapshot(self, prefix: str, hw_type: _HwType) -> _HwTerm:
         if isinstance(hw_type, _ScalarType):
             return _ScalarTerm(self.state_candidate[prefix], hw_type.width)
@@ -976,27 +1429,46 @@ class _AstGraphBuilder:
                 hw_type,
                 {
                     fname: self._read_state_snapshot(f"{prefix}_{fname}", ftype)
-                    for fname, ftype in hw_type.fields
+                    for fname, ftype, _ in hw_type.fields
                 },
             )
         return _TableTerm(prefix, hw_type, self.state_candidate[prefix])
 
     def _write_state_candidate(
-        self, prefix: str, hw_type: _HwType, val: _HwTerm, ast_node: ast.AST
+        self, prefix: str, hw_type: _HwType, val: _HwTerm | int, ast_node: ast.AST
     ) -> None:
         if isinstance(hw_type, _ScalarType):
             scalar = self._coerce_scalar(val, hw_type.width, ast_node)
             self.state_candidate[prefix] = scalar.term
             return
         if isinstance(hw_type, _StructDef):
+            if isinstance(val, int) and val == 0:
+                for fname, ftype, _ in hw_type.fields:
+                    self._write_state_candidate(f"{prefix}_{fname}", ftype, 0, ast_node)
+                return
             if not isinstance(val, _StructTerm) or val.struct_def.name != hw_type.name:
                 raise ValueError(f"expected struct {hw_type.name} for state {prefix}")
-            for fname, ftype in hw_type.fields:
+            for fname, ftype, _ in hw_type.fields:
                 self._write_state_candidate(
                     f"{prefix}_{fname}", ftype, val.fields[fname], ast_node
                 )
             return
-        raise ValueError("whole-Table state overwrite unsupported; use indexed write")
+        if isinstance(hw_type, _TableDef) and isinstance(val, int):
+            masked = val & ((1 << hw_type.element_width) - 1)
+            bits = f"{masked:0{hw_type.element_width}b}"
+            splat = self._emit_op(
+                "table_const",
+                hw_type.element_width,
+                [],
+                ast_node,
+                attrs={"table": prefix, "size": hw_type.size, "bits": bits},
+                extra_digest=f"{prefix}:{hw_type.size}:{bits}",
+            )
+            self.state_candidate[prefix] = splat.term
+            return
+        raise ValueError(
+            "whole-Table state overwrite requires integer splat or indexed write"
+        )
 
     def _coerce_scalar(
         self, val: _HwTerm | int, width: int, ast_node: ast.AST
@@ -1051,7 +1523,7 @@ class _AstGraphBuilder:
                     fname: self._select_hw(
                         cond1, on_true.fields[fname], on_false.fields[fname], ast_node
                     )
-                    for fname, _ in on_true.struct_def.fields
+                    for fname, _, _ in on_true.struct_def.fields
                 },
             )
         if isinstance(on_true, _ScalarTerm) or isinstance(on_false, _ScalarTerm):
@@ -1074,15 +1546,17 @@ class _AstGraphBuilder:
             )
         raise ValueError("unsupported conditional expression operands")
 
-    def _default_field(self, ftype: _HwType, ast_node: ast.AST) -> _HwTerm:
+    def _default_field(
+        self, ftype: _HwType, default_val: int, ast_node: ast.AST
+    ) -> _HwTerm:
         if isinstance(ftype, _ScalarType):
-            return self._const_term(0, ftype.width, ast_node)
+            return self._const_term(default_val, ftype.width, ast_node)
         if isinstance(ftype, _StructDef):
             return _StructTerm(
                 ftype,
                 {
-                    sub_name: self._default_field(sub_type, ast_node)
-                    for sub_name, sub_type in ftype.fields
+                    sub_name: self._default_field(sub_type, sub_def, ast_node)
+                    for sub_name, sub_type, sub_def in ftype.fields
                 },
             )
         raise ValueError("struct cannot contain Table field")
@@ -1216,12 +1690,17 @@ class _AstGraphBuilder:
                 idx_s = self._coerce_scalar(
                     idx_val, base.table_def.index_width, node  # type: ignore[arg-type]
                 )
-                return self._emit_op(
+                read_s = self._emit_op(
                     "table_read",
                     base.table_def.element_width,
                     [base.term, idx_s.term],
                     node,
                 )
+                if base.table_def.element_struct is not None:
+                    return self._unpack_scalar_to_hw(
+                        read_s, base.table_def.element_struct, node
+                    )
+                return read_s
             if isinstance(base, _ScalarTerm) and isinstance(node.slice, ast.Slice):
                 low = (
                     self._eval_static_int(node.slice.lower)
@@ -1259,6 +1738,45 @@ class _AstGraphBuilder:
                 if isinstance(node.func, ast.Attribute)
                 else (node.func.id if isinstance(node.func, ast.Name) else "")
             )
+            if callee == "four_state":
+                if (
+                    len(node.args) != 1
+                    or not isinstance(node.args[0], ast.Constant)
+                    or not isinstance(node.args[0].value, str)
+                ):
+                    raise ValueError("ac.four_state requires a string bit pattern")
+                pat = node.args[0].value.replace("_", "").lower()
+                if not pat or any(ch not in "01xz" for ch in pat):
+                    raise ValueError(f"invalid ac.four_state literal {pat!r}")
+                return self._emit_op(
+                    "const",
+                    len(pat),
+                    [],
+                    node,
+                    attrs={"bits": pat},
+                    extra_digest=pat,
+                )
+            if callee == "case_eq":
+                if len(node.args) != 2:
+                    raise ValueError("ac.case_eq requires two arguments")
+                lhs_v = self.eval_expr(node.args[0], env, state_types)
+                rhs_v = self.eval_expr(node.args[1], env, state_types)
+                lw = lhs_v.width if isinstance(lhs_v, _ScalarTerm) else 0
+                rw = rhs_v.width if isinstance(rhs_v, _ScalarTerm) else 0
+                w = max(1, lw, rw)
+                l_s = self._coerce_scalar(lhs_v, w, node)  # type: ignore[arg-type]
+                r_s = self._coerce_scalar(rhs_v, w, node)  # type: ignore[arg-type]
+                return self._emit_op("case_eq", 1, [l_s.term, r_s.term], node)
+            if callee == "is_known":
+                if len(node.args) != 1:
+                    raise ValueError("ac.is_known requires one argument")
+                opnd = self.eval_expr(node.args[0], env, state_types)
+                if isinstance(opnd, _StructTerm):
+                    s_op = self._pack_hw_to_scalar(opnd, opnd.struct_def, node)
+                else:
+                    w_op = opnd.width if isinstance(opnd, _ScalarTerm) else 1
+                    s_op = self._coerce_scalar(opnd, w_op, node)  # type: ignore[arg-type]
+                return self._emit_op("is_known", 1, [s_op.term], node)
             if callee == "concat":
                 parts = [self.eval_expr(arg, env, state_types) for arg in node.args]
                 scalars: list[_ScalarTerm] = []
@@ -1266,13 +1784,16 @@ class _AstGraphBuilder:
                     if not isinstance(item, _ScalarTerm):
                         raise ValueError("ac.concat requires scalar Bits arguments")
                     scalars.append(item)
+                if len(scalars) == 1:
+                    return scalars[0]
                 total_w = sum(s.width for s in scalars)
                 return self._emit_op("concat", total_w, [s.term for s in scalars], node)
             if callee in self.structs:
                 sdef = self.structs[callee]
                 fields: dict[str, _HwTerm] = {}
+                field_map = {fn: (ft, fd) for fn, ft, fd in sdef.fields}
                 for idx, pos_arg in enumerate(node.args):
-                    fname, ftype = sdef.fields[idx]
+                    fname, ftype, _ = sdef.fields[idx]
                     raw_v = self.eval_expr(pos_arg, env, state_types)
                     fields[fname] = (
                         self._coerce_scalar(raw_v, ftype.width, node)  # type: ignore[arg-type]
@@ -1281,17 +1802,43 @@ class _AstGraphBuilder:
                     )
                 for kw in node.keywords:
                     assert kw.arg is not None
-                    ftype = dict(sdef.fields)[kw.arg]
+                    ftype, _ = field_map[kw.arg]
                     raw_v = self.eval_expr(kw.value, env, state_types)
                     fields[kw.arg] = (
                         self._coerce_scalar(raw_v, ftype.width, node)  # type: ignore[arg-type]
                         if isinstance(ftype, _ScalarType)
                         else raw_v  # type: ignore[assignment]
                     )
-                for fname, ftype in sdef.fields:
+                for fname, ftype, fdefault in sdef.fields:
                     if fname not in fields:
-                        fields[fname] = self._default_field(ftype, node)
+                        fields[fname] = self._default_field(ftype, fdefault, node)
                 return _StructTerm(sdef, fields)
+            if callee in self.methods:
+                mfn = self.methods[callee]
+                m_env: dict[str, _HwTerm | int] = dict(getattr(self, "module_env", {}))
+                for idx, pos_arg in enumerate(node.args):
+                    p = mfn.args.args[idx]
+                    p_val = self.eval_expr(pos_arg, env, state_types)
+                    if p.annotation is not None:
+                        pt = self.resolve_type(p.annotation)
+                        if isinstance(pt, _ScalarType):
+                            p_val = self._coerce_scalar(p_val, pt.width, node)  # type: ignore[arg-type]
+                    m_env[p.arg] = p_val  # type: ignore[assignment]
+                param_by_name = {p.arg: p for p in mfn.args.args}
+                for kw in node.keywords:
+                    assert kw.arg is not None
+                    p = param_by_name[kw.arg]
+                    p_val = self.eval_expr(kw.value, env, state_types)
+                    if p.annotation is not None:
+                        pt = self.resolve_type(p.annotation)
+                        if isinstance(pt, _ScalarType):
+                            p_val = self._coerce_scalar(p_val, pt.width, node)  # type: ignore[arg-type]
+                    m_env[kw.arg] = p_val  # type: ignore[assignment]
+                _, new_cand, m_ret = _exec_rule_block(
+                    self, mfn.body, m_env, self.state_candidate, state_types
+                )
+                self.state_candidate = dict(new_cand)
+                return () if m_ret is None else m_ret  # type: ignore[return-value]
         if isinstance(node, ast.Tuple):
             return tuple(
                 self.eval_expr(elt, env, state_types)  # type: ignore[misc]
@@ -1311,7 +1858,7 @@ class _AstGraphBuilder:
             self.outputs[prefix] = c.term
             return
         if isinstance(val, _StructTerm):
-            for fname, _ in val.struct_def.fields:
+            for fname, _, _ in val.struct_def.fields:
                 sub_name = f"{prefix}_{fname}" if prefix else fname
                 self._flatten_outputs(sub_name, val.fields[fname], ast_node)
             return
@@ -1333,6 +1880,15 @@ class _AstGraphBuilder:
         mode_tag = "mode:4state|" if four_state else "mode:2state|"
         root_seed = mode_tag + "|".join(f"{k}={v}" for k, v in sorted(cones.items()))
         subgraph_digest = _sha256_hex(root_seed)
+        transitive_digests = _compute_transitive_cone_digests(
+            nodes=self.nodes,
+            tables=self.tables,
+            init=self.init,
+            next_map=self.next_map,
+            outputs=self.outputs,
+            cone_digests=cones,
+            four_state=four_state,
+        )
 
         # Indexed state groups (same prefix*suffix convention as gfir-smt.cpp).
         raw_groups: dict[str, list[tuple[int, str]]] = {}
@@ -1411,9 +1967,96 @@ class _AstGraphBuilder:
             bit_slice_symmetric_inputs=bit_slice_sym,
             subgraph_digest=subgraph_digest,
             cone_digests=cones,
+            transitive_cone_digests=transitive_digests,
             source_spans=self.spans,
+            contracts=dict(self.contracts),
             four_state=four_state,
         )
+
+
+_ALLOWED_CONTRACT_KEYS = frozenset(
+    {
+        "ndf_implements",
+        "ndf_verifies",
+        "ndf_options",
+        "rewrite_policy",
+        "assumes",
+        "ensures",
+        "invariants",
+        "notes",
+    }
+)
+_ALLOWED_REWRITE_POLICIES = frozenset({"forbid", "lockstep", "elastic"})
+
+
+def _extract_decorator_contract(
+    fn: ast.FunctionDef,
+) -> tuple[str, dict[str, object] | None]:
+    kind = ""
+    contract_dict: dict[str, object] | None = None
+    for dec in fn.decorator_list:
+        target = dec.func if isinstance(dec, ast.Call) else dec
+        dname = (
+            target.attr
+            if isinstance(target, ast.Attribute)
+            else (target.id if isinstance(target, ast.Name) else "")
+        )
+        if dname in ("module", "rule", "method"):
+            kind = dname
+            if isinstance(dec, ast.Call):
+                for kw in dec.keywords:
+                    if kw.arg == "contract":
+                        if (
+                            isinstance(kw.value, ast.Constant)
+                            and kw.value.value is None
+                        ):
+                            continue
+                        try:
+                            parsed = ast.literal_eval(kw.value)
+                        except (ValueError, SyntaxError) as exc:
+                            raise ValueError(
+                                f"contract on {fn.name} at line {fn.lineno} must be a pure literal dict"
+                            ) from exc
+                        if not isinstance(parsed, dict):
+                            raise ValueError(
+                                f"contract on {fn.name} at line {fn.lineno} must be a dict"
+                            )
+                        unknown = set(parsed) - _ALLOWED_CONTRACT_KEYS
+                        if unknown:
+                            raise ValueError(
+                                f"unsupported contract keys {sorted(unknown)} on {fn.name} at line {fn.lineno}"
+                            )
+                        normalized: dict[str, object] = {
+                            "line": fn.lineno,
+                            "symbol": fn.name,
+                        }
+                        for key, val in parsed.items():
+                            if key == "rewrite_policy":
+                                if val not in _ALLOWED_REWRITE_POLICIES:
+                                    raise ValueError(
+                                        f"invalid rewrite_policy {val!r} on {fn.name} at line {fn.lineno}"
+                                    )
+                                normalized[key] = val
+                            elif key in (
+                                "ndf_implements",
+                                "ndf_verifies",
+                                "ndf_options",
+                            ):
+                                if isinstance(val, str):
+                                    items = [val]
+                                elif isinstance(val, list | tuple) and all(
+                                    isinstance(x, str) and x for x in val
+                                ):
+                                    items = list(val)
+                                else:
+                                    raise ValueError(
+                                        f"{key} on {fn.name} at line {fn.lineno} must be a string or list of strings"
+                                    )
+                                normalized[key] = items
+                            else:
+                                normalized[key] = val
+                        contract_dict = normalized
+    return kind, contract_dict
 
 
 def _collect_declarations(
@@ -1451,12 +2094,23 @@ def _collect_declarations(
                     pass
         elif isinstance(stmt, ast.ClassDef):
             tmp = _AstGraphBuilder(captured, structs, consts)
-            fields: list[tuple[str, _HwType]] = []
+            fields: list[tuple[str, _HwType, int]] = []
             for item in stmt.body:
                 if isinstance(item, ast.AnnAssign) and isinstance(
                     item.target, ast.Name
                 ):
-                    fields.append((item.target.id, tmp.resolve_type(item.annotation)))
+                    default_int = (
+                        tmp._eval_static_int(item.value)
+                        if item.value is not None
+                        else 0
+                    )
+                    fields.append(
+                        (
+                            item.target.id,
+                            tmp.resolve_type(item.annotation),
+                            default_int,
+                        )
+                    )
             if fields:
                 structs[stmt.name] = _StructDef(stmt.name, tuple(fields))
     return captured
@@ -1481,15 +2135,19 @@ def _exec_rule_block(
         builder.state_candidate = dict(curr_cand)
         if isinstance(stmt, ast.Pass):
             continue
-        if (
-            isinstance(stmt, ast.Expr)
-            and isinstance(stmt.value, ast.Constant)
-            and isinstance(stmt.value.value, str)
-        ):
-            continue
+        if isinstance(stmt, ast.Expr):
+            if isinstance(stmt.value, ast.Constant) and isinstance(
+                stmt.value.value, str
+            ):
+                continue
+            if isinstance(stmt.value, ast.Call):
+                _ = builder.eval_expr(stmt.value, curr_env, state_types)
+                curr_cand = dict(builder.state_candidate)
+                continue
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             tgt = stmt.targets[0]
             val = builder.eval_expr(stmt.value, curr_env, state_types)
+            curr_cand = dict(builder.state_candidate)
             if isinstance(tgt, ast.Name):
                 if tgt.id in state_types:
                     builder._write_state_candidate(
@@ -1501,6 +2159,28 @@ def _exec_rule_block(
                     curr_cand = dict(builder.state_candidate)
                 else:
                     curr_env[tgt.id] = val  # type: ignore[assignment]
+            elif isinstance(tgt, ast.Attribute) and isinstance(tgt.value, ast.Name):
+                base_obj = curr_env.get(tgt.value.id)
+                if not isinstance(base_obj, _StructTerm):
+                    raise ValueError(
+                        f"field assignment requires local Struct variable at line {stmt.lineno}"
+                    )
+                field_map = {fn: ft for fn, ft, _ in base_obj.struct_def.fields}
+                if tgt.attr not in field_map:
+                    raise ValueError(
+                        f"unknown field .{tgt.attr} on {base_obj.struct_def.name}"
+                    )
+                ftype = field_map[tgt.attr]
+                new_fval = (
+                    builder._coerce_scalar(val, ftype.width, stmt)  # type: ignore[arg-type]
+                    if isinstance(ftype, _ScalarType)
+                    else val
+                )
+                updated_fields = dict(base_obj.fields)
+                updated_fields[tgt.attr] = new_fval  # type: ignore[assignment]
+                curr_env[tgt.value.id] = _StructTerm(
+                    base_obj.struct_def, updated_fields
+                )
             elif isinstance(tgt, ast.Subscript) and isinstance(tgt.value, ast.Name):
                 tbl_name = tgt.value.id
                 tbl_type = state_types.get(tbl_name)
@@ -1509,14 +2189,20 @@ def _exec_rule_block(
                         f"indexed assignment requires Table state: {tbl_name}"
                     )
                 idx_val = builder.eval_expr(tgt.slice, curr_env, state_types)
+                curr_cand = dict(builder.state_candidate)
                 idx_s = builder._coerce_scalar(
                     idx_val,  # type: ignore[arg-type]
                     tbl_type.index_width,
                     stmt,
                 )
-                val_s = builder._coerce_scalar(
+                elem_hw_type: _HwType = (
+                    tbl_type.element_struct
+                    if tbl_type.element_struct is not None
+                    else _ScalarType(tbl_type.element_width)
+                )
+                val_s = builder._pack_hw_to_scalar(
                     val,  # type: ignore[arg-type]
-                    tbl_type.element_width,
+                    elem_hw_type,
                     stmt,
                 )
                 store_term = builder._emit_op(
@@ -1537,6 +2223,7 @@ def _exec_rule_block(
         ):
             ann_t = builder.resolve_type(stmt.annotation)
             val = builder.eval_expr(stmt.value, curr_env, state_types)
+            curr_cand = dict(builder.state_candidate)
             if isinstance(ann_t, _ScalarType):
                 curr_env[stmt.target.id] = builder._coerce_scalar(
                     val,  # type: ignore[arg-type]
@@ -1547,6 +2234,7 @@ def _exec_rule_block(
                 curr_env[stmt.target.id] = val  # type: ignore[assignment]
         elif isinstance(stmt, ast.If):
             raw_test = builder.eval_expr(stmt.test, curr_env, state_types)
+            curr_cand = dict(builder.state_candidate)
             cond = builder._to_bool1(raw_test, stmt)  # type: ignore[arg-type]
             then_env, then_cand, then_ret = _exec_rule_block(
                 builder, stmt.body, curr_env, curr_cand, state_types
@@ -1619,6 +2307,7 @@ def _exec_rule_block(
                 if stmt.value is not None
                 else ()
             )
+            curr_cand = dict(builder.state_candidate)
         else:
             raise ValueError(
                 f"unsupported statement {type(stmt).__name__} in @ac.rule capture "
@@ -1627,6 +2316,208 @@ def _exec_rule_block(
 
     builder.state_candidate = dict(curr_cand)
     return curr_env, curr_cand, ret_val
+
+
+def _is_table_constructor_call(node: ast.AST) -> ast.Subscript | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+        base = node.func.value
+        bname = (
+            base.attr
+            if isinstance(base, ast.Attribute)
+            else (base.id if isinstance(base, ast.Name) else "")
+        )
+        if bname == "table":
+            return node.func
+    return None
+
+
+def _is_queue_constructor_call(node: ast.AST) -> ast.Subscript | None:
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript):
+        base = node.func.value
+        bname = (
+            base.attr
+            if isinstance(base, ast.Attribute)
+            else (base.id if isinstance(base, ast.Name) else "")
+        )
+        if bname == "queue":
+            return node.func
+    return None
+
+
+def _lower_module_queue(
+    builder: _AstGraphBuilder,
+    qname: str,
+    call_node: ast.Call,
+    sub_node: ast.Subscript,
+    env: dict[str, _HwTerm | int],
+    state_types: dict[str, _HwType],
+) -> tuple[_StructTerm, Callable[[], None]]:
+    elem_t = builder.resolve_type(sub_node.slice)
+    if isinstance(elem_t, _ScalarType):
+        elem_w = elem_t.width
+        elem_struct: _StructDef | None = None
+    elif isinstance(elem_t, _StructDef):
+        elem_w = elem_t.packed_width
+        elem_struct = elem_t
+    else:
+        raise ValueError("ac.queue element must be scalar Bits or Struct")
+
+    kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg is not None}
+    depth = builder._eval_static_int(kw_map["depth"])
+    ready_policy = "local_occupancy"
+    if "ready_policy" in kw_map and isinstance(kw_map["ready_policy"], ast.Constant):
+        ready_policy = str(kw_map["ready_policy"].value)
+
+    in_valid = builder._to_bool1(
+        builder.eval_expr(kw_map["in_valid"], env, state_types),  # type: ignore[arg-type]
+        call_node,
+    )
+    in_data_raw = builder.eval_expr(kw_map["in_data"], env, state_types)
+    in_data_packed = builder._pack_hw_to_scalar(
+        in_data_raw,  # type: ignore[arg-type]
+        elem_t,
+        call_node,
+    )
+    out_ready = builder._to_bool1(
+        builder.eval_expr(kw_map["out_ready"], env, state_types),  # type: ignore[arg-type]
+        call_node,
+    )
+
+    tbl_def = _TableDef(element_width=elem_w, size=depth, element_struct=elem_struct)
+    idx_w = tbl_def.index_width
+    cnt_w = max(1, depth.bit_length())
+    mem_name = f"__q_{qname}_mem"
+    head_name = f"__q_{qname}_head"
+    tail_name = f"__q_{qname}_tail"
+    cnt_name = f"__q_{qname}_count"
+
+    state_types[mem_name] = tbl_def
+    state_types[head_name] = _ScalarType(idx_w)
+    state_types[tail_name] = _ScalarType(idx_w)
+    state_types[cnt_name] = _ScalarType(cnt_w)
+    mem_term = builder._bind_state(mem_name, tbl_def, call_node)
+    head_term = builder._bind_state(head_name, _ScalarType(idx_w), call_node)
+    tail_term = builder._bind_state(tail_name, _ScalarType(idx_w), call_node)
+    cnt_term = builder._bind_state(cnt_name, _ScalarType(cnt_w), call_node)
+    assert isinstance(mem_term, _TableTerm)
+    assert isinstance(head_term, _ScalarTerm)
+    assert isinstance(tail_term, _ScalarTerm)
+    assert isinstance(cnt_term, _ScalarTerm)
+
+    zero_cnt = builder._const_term(0, cnt_w, call_node)
+    depth_cnt = builder._const_term(depth, cnt_w, call_node)
+    q_valid = builder._emit_op("ne", 1, [cnt_term.term, zero_cnt.term], call_node)
+    not_full = builder._emit_op("ult", 1, [cnt_term.term, depth_cnt.term], call_node)
+    q_ready = (
+        builder._emit_op("or", 1, [not_full.term, out_ready.term], call_node)
+        if ready_policy == "combinational"
+        else not_full
+    )
+    raw_head_elem = builder._emit_op(
+        "table_read", elem_w, [mem_term.term, head_term.term], call_node
+    )
+    q_data = builder._unpack_scalar_to_hw(raw_head_elem, elem_t, call_node)
+
+    view_def = _StructDef(
+        f"__QueueView_{qname}",
+        (
+            ("valid", _ScalarType(1), 0),
+            ("ready", _ScalarType(1), 0),
+            ("data", elem_t, 0),
+        ),
+    )
+    view_term = _StructTerm(
+        view_def, {"valid": q_valid, "ready": q_ready, "data": q_data}
+    )
+
+    def _commit_queue_transition() -> None:
+        pop = builder._emit_op("and", 1, [q_valid.term, out_ready.term], call_node)
+        push = builder._emit_op("and", 1, [in_valid.term, q_ready.term], call_node)
+        stored = builder._emit_op(
+            "table_store",
+            elem_w,
+            [mem_term.term, tail_term.term, in_data_packed.term],
+            call_node,
+            attrs={"table": mem_name, "size": depth},
+            extra_digest=str(depth),
+        )
+        next_mem = builder._emit_op(
+            "table_select", elem_w, [push.term, stored.term, mem_term.term], call_node
+        )
+        last_idx = builder._const_term(depth - 1, idx_w, call_node)
+        zero_idx = builder._const_term(0, idx_w, call_node)
+        one_idx = builder._const_term(1, idx_w, call_node)
+
+        head_at_end = builder._emit_op(
+            "eq", 1, [head_term.term, last_idx.term], call_node
+        )
+        head_inc = builder._emit_op(
+            "select",
+            idx_w,
+            [
+                head_at_end.term,
+                zero_idx.term,
+                builder._emit_op(
+                    "add", idx_w, [head_term.term, one_idx.term], call_node
+                ).term,
+            ],
+            call_node,
+        )
+        next_head = builder._emit_op(
+            "select", idx_w, [pop.term, head_inc.term, head_term.term], call_node
+        )
+
+        tail_at_end = builder._emit_op(
+            "eq", 1, [tail_term.term, last_idx.term], call_node
+        )
+        tail_inc = builder._emit_op(
+            "select",
+            idx_w,
+            [
+                tail_at_end.term,
+                zero_idx.term,
+                builder._emit_op(
+                    "add", idx_w, [tail_term.term, one_idx.term], call_node
+                ).term,
+            ],
+            call_node,
+        )
+        next_tail = builder._emit_op(
+            "select", idx_w, [push.term, tail_inc.term, tail_term.term], call_node
+        )
+
+        one_cnt = builder._const_term(1, cnt_w, call_node)
+        not_pop = builder._emit_op("not", 1, [pop.term], call_node)
+        not_push = builder._emit_op("not", 1, [push.term], call_node)
+        push_only = builder._emit_op("and", 1, [push.term, not_pop.term], call_node)
+        pop_only = builder._emit_op("and", 1, [not_push.term, pop.term], call_node)
+        cnt_plus = builder._emit_op(
+            "add", cnt_w, [cnt_term.term, one_cnt.term], call_node
+        )
+        cnt_minus = builder._emit_op(
+            "sub", cnt_w, [cnt_term.term, one_cnt.term], call_node
+        )
+        next_cnt = builder._emit_op(
+            "select",
+            cnt_w,
+            [
+                push_only.term,
+                cnt_plus.term,
+                builder._emit_op(
+                    "select",
+                    cnt_w,
+                    [pop_only.term, cnt_minus.term, cnt_term.term],
+                    call_node,
+                ).term,
+            ],
+            call_node,
+        )
+        builder.state_candidate[mem_name] = next_mem.term
+        builder.state_candidate[head_name] = next_head.term
+        builder.state_candidate[tail_name] = next_tail.term
+        builder.state_candidate[cnt_name] = next_cnt.term
+
+    return view_term, _commit_queue_transition
 
 
 def extract_module_step_graph(
@@ -1662,6 +2553,10 @@ def extract_module_step_graph(
     mod_fn = mod_funcs[0]
 
     builder = _AstGraphBuilder(captured, structs, consts)
+    _, mod_contract = _extract_decorator_contract(mod_fn)
+    if mod_contract is not None:
+        builder.contracts["module"] = mod_contract
+
     env: dict[str, _HwTerm | int] = {}
     for arg in mod_fn.args.args:
         if arg.annotation is None:
@@ -1670,7 +2565,8 @@ def extract_module_step_graph(
         env[arg.arg] = builder._bind_input(arg.arg, port_type, arg)
 
     state_types: dict[str, _HwType] = {}
-    rule_fn: ast.FunctionDef | None = None
+    rule_fns: list[ast.FunctionDef] = []
+    queue_commits: list[Callable[[], None]] = []
     mod_ret_stmt: ast.Return | None = None
     for stmt in mod_fn.body:
         if (
@@ -1682,22 +2578,76 @@ def extract_module_step_graph(
         if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
             st_name = stmt.target.id
             st_type = builder.resolve_type(stmt.annotation)
+            init_bits_override: str | None = None
+            init_int = 0
+            if stmt.value is not None:
+                if (
+                    isinstance(stmt.value, ast.Call)
+                    and (
+                        (
+                            isinstance(stmt.value.func, ast.Attribute)
+                            and stmt.value.func.attr == "four_state"
+                        )
+                        or (
+                            isinstance(stmt.value.func, ast.Name)
+                            and stmt.value.func.id == "four_state"
+                        )
+                    )
+                    and len(stmt.value.args) == 1
+                    and isinstance(stmt.value.args[0], ast.Constant)
+                    and isinstance(stmt.value.args[0].value, str)
+                ):
+                    init_bits_override = (
+                        stmt.value.args[0].value.replace("_", "").lower()
+                    )
+                else:
+                    try:
+                        init_int = builder._eval_static_int(stmt.value)
+                    except ValueError:
+                        init_int = 0
             state_types[st_name] = st_type
-            builder._bind_state(st_name, st_type, stmt)
+            builder._bind_state(
+                st_name,
+                st_type,
+                stmt,
+                init_bits_override=init_bits_override,
+                init_int=init_int,
+            )
         elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
             tgt = stmt.targets[0]
             if not isinstance(tgt, ast.Name) or tgt.id in state_types:
                 raise ValueError(
                     f"unsupported module-level assignment at line {stmt.lineno}"
                 )
-            val = builder.eval_expr(stmt.value, env, state_types)
-            env[tgt.id] = val  # type: ignore[assignment]
-        elif isinstance(stmt, ast.FunctionDef):
-            if rule_fn is not None:
-                raise ValueError(
-                    f"multiple @ac.rule functions unsupported in {mod_fn.name}"
+            tbl_sub = _is_table_constructor_call(stmt.value)
+            q_sub = _is_queue_constructor_call(stmt.value)
+            if tbl_sub is not None and isinstance(stmt.value, ast.Call):
+                st_type = builder.resolve_type(tbl_sub)
+                init_int = 0
+                for kw in stmt.value.keywords:
+                    if kw.arg == "init":
+                        init_int = builder._eval_static_int(kw.value)
+                state_types[tgt.id] = st_type
+                builder._bind_state(tgt.id, st_type, stmt, init_int=init_int)
+            elif q_sub is not None and isinstance(stmt.value, ast.Call):
+                q_view, q_commit = _lower_module_queue(
+                    builder, tgt.id, stmt.value, q_sub, env, state_types
                 )
-            rule_fn = stmt
+                env[tgt.id] = q_view
+                queue_commits.append(q_commit)
+            else:
+                val = builder.eval_expr(stmt.value, env, state_types)
+                env[tgt.id] = val  # type: ignore[assignment]
+        elif isinstance(stmt, ast.FunctionDef):
+            fn_kind, fn_contract = _extract_decorator_contract(stmt)
+            if fn_kind == "method":
+                builder.methods[stmt.name] = stmt
+                if fn_contract is not None:
+                    builder.contracts[f"method:{stmt.name}"] = fn_contract
+            else:
+                rule_fns.append(stmt)
+                if fn_contract is not None:
+                    builder.contracts[f"rule:{stmt.name}"] = fn_contract
         elif isinstance(stmt, ast.Return):
             mod_ret_stmt = stmt
         else:
@@ -1706,21 +2656,33 @@ def extract_module_step_graph(
                 f"at line {stmt.lineno}"
             )
 
-    if rule_fn is None:
+    if not rule_fns and not queue_commits:
         raise ValueError(f"module {mod_fn.name} defines no @ac.rule transaction")
 
-    _, _, rule_ret = _exec_rule_block(
-        builder, rule_fn.body, env, builder.state_candidate, state_types
-    )
-    if rule_ret is not None and rule_ret != ():
-        prefix = "" if isinstance(rule_ret, _StructTerm | tuple) else "result"
-        builder._flatten_outputs(prefix, rule_ret, rule_fn)
+    builder.module_env = dict(env)  # type: ignore[attr-defined]
+    last_rule_ret: object | None = None
+    last_rule_fn: ast.FunctionDef | None = None
+    for rfn in rule_fns:
+        _, _, r_ret = _exec_rule_block(
+            builder, rfn.body, env, builder.state_candidate, state_types
+        )
+        if r_ret is not None and r_ret != ():
+            last_rule_ret = r_ret
+            last_rule_fn = rfn
+
+    for q_commit in queue_commits:
+        q_commit()
+
+    rule_names = {rfn.name for rfn in rule_fns}
+    if last_rule_ret is not None and last_rule_fn is not None:
+        prefix = "" if isinstance(last_rule_ret, _StructTerm | tuple) else "result"
+        builder._flatten_outputs(prefix, last_rule_ret, last_rule_fn)
     elif (
         mod_ret_stmt is not None
         and mod_ret_stmt.value is not None
         and not (
             isinstance(mod_ret_stmt.value, ast.Name)
-            and mod_ret_stmt.value.id == rule_fn.name
+            and mod_ret_stmt.value.id in rule_names
         )
     ):
         # Module-level combinational output evaluated against committed state snapshot.

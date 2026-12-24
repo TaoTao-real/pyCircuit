@@ -17,6 +17,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include <algorithm>
 #include <map>
+#include <set>
 
 using namespace mlir;
 namespace ac = acir::ac;
@@ -86,7 +87,8 @@ struct StepGraph {
   bool fourState = false;
   bool modular = false;
   std::string subgraphDigest;
-  json::Object nodes, tables, init, next, outputs, stateGroups, coneDigests;
+  json::Object nodes, tables, init, next, outputs, stateGroups, coneDigests,
+      transitiveConeDigests;
   json::Array order, accesses, fifos, payloadOnlyInputs, bitSliceSymmetricInputs;
 
   void node(StringRef id, StringRef opcode, uint64_t width,
@@ -104,6 +106,7 @@ struct StepGraph {
       obj["modular"] = modular;
       obj["subgraph_digest"] = subgraphDigest;
       obj["cone_digests"] = std::move(coneDigests);
+      obj["transitive_cone_digests"] = std::move(transitiveConeDigests);
       obj["nodes"] = std::move(nodes);
       obj["tables"] = std::move(tables);
       obj["fifos"] = std::move(fifos);
@@ -228,6 +231,61 @@ class StepEmitter {
       return;
     graph->subgraphDigest = sha256Hex(rootSeed);
 
+    // Compute cross-cycle transitive state-closure digests so upstream next-state
+    // or initializer changes invalidate downstream cached rewrite receipts.
+    llvm::StringMap<SmallVector<std::string, 4>> nodeArgsMap;
+    for (const auto &kv : graph->nodes) {
+      if (const auto *nObj = kv.second.getAsObject()) {
+        if (const auto *aArr = nObj->getArray("args")) {
+          for (const auto &aVal : *aArr)
+            if (auto aStr = aVal.getAsString())
+              nodeArgsMap[kv.first].push_back(aStr->str());
+        }
+      }
+    }
+    llvm::StringMap<unsigned> committedToSlot;
+    for (auto [idx, comm] : llvm::enumerate(committed))
+      committedToSlot[comm] = idx;
+
+    auto computeTransitive = [&](StringRef key, StringRef rootTerm) {
+      llvm::StringSet<> visitedTerms;
+      std::set<std::string> closureStates;
+      SmallVector<std::string, 16> worklist{rootTerm.str()};
+      while (!worklist.empty()) {
+        std::string curr = worklist.pop_back_val();
+        if (!visitedTerms.insert(curr).second)
+          continue;
+        auto slotIt = committedToSlot.find(curr);
+        if (slotIt != committedToSlot.end()) {
+          unsigned sIdx = slotIt->second;
+          closureStates.insert(stateNames[sIdx]);
+          worklist.push_back(candidate[sIdx]);
+        }
+        auto argIt = nodeArgsMap.find(curr);
+        if (argIt != nodeArgsMap.end())
+          for (const std::string &dep : argIt->second)
+            worklist.push_back(dep);
+      }
+      std::string seed = (fourState ? "tmode:4state|" : "tmode:2state|");
+      auto rootFound = cones.find(key.str());
+      seed += key.str() + "=" +
+              (rootFound != cones.end() ? rootFound->second
+                                        : sha256Hex(rootTerm));
+      for (const std::string &st : closureStates) {
+        std::string stKey = "state:" + st;
+        auto stCone = cones.find(stKey);
+        auto commFound = termDigests.find("q_" + st);
+        seed += "|dep:" + st + ":" +
+                (commFound != termDigests.end() ? commFound->second : "") +
+                ":" + (stCone != cones.end() ? stCone->second : "");
+      }
+      graph->transitiveConeDigests[key.str()] = sha256Hex(seed);
+    };
+    for (auto [index, nextTerm] : llvm::enumerate(candidate))
+      computeTransitive("state:" + stateNames[index], nextTerm);
+    for (const auto &entry : outputMap)
+      computeTransitive(("output:" + entry.getKey()).str(), entry.getValue());
+
     std::map<std::string, SmallVector<std::pair<uint64_t, std::string>>> groups;
     for (const std::string &varName : stateNames) {
       if (auto indexed = indexedTemplate(varName))
@@ -302,8 +360,14 @@ class StepEmitter {
   }
 
   void declareTable(StringRef name, const TableMeta &meta) {
-    body << "(declare-fun " << name << " () (Array (_ BitVec " << meta.indexWidth
-         << ") (_ BitVec " << meta.elementWidth << ")))\n";
+    if (!fourState) {
+      body << "(declare-fun " << name << " () (Array (_ BitVec "
+           << meta.indexWidth << ") (_ BitVec " << meta.elementWidth << ")))\n";
+      return;
+    }
+    for (StringRef plane : {"_v", "_k", "_z"})
+      body << "(declare-fun " << name << plane << " () (Array (_ BitVec "
+           << meta.indexWidth << ") (_ BitVec " << meta.elementWidth << ")))\n";
   }
 
   void definePlane(StringRef name, StringRef suffix, uint64_t width,
@@ -581,6 +645,32 @@ class StepEmitter {
         zExpr = "(" + ext + args[0] + "_z)";
       }
       knownOut = staticallyKnownTerms.contains(args[0]);
+    } else if (auto tblRead = dyn_cast<ac::TableReadOp>(op)) {
+      auto tblIt = stateTables.find(args[0]);
+      if (tblIt == stateTables.end())
+        return op.emitOpError("table.read requires a tracked SMT Table");
+      auto idxW =
+          hardware.getPackedWidth(tblRead.getIndex().getType(), {}, &op);
+      if (failed(idxW))
+        return failure();
+      std::string normIdx =
+          resizeIndexExpr(args[1] + "_v", *idxW, tblIt->second.indexWidth);
+      unsigned cmpW = std::max<unsigned>(*idxW, tblIt->second.indexWidth + 1);
+      std::string cmpIdx = resizeIndexExpr(args[1] + "_v", *idxW, cmpW);
+      std::string bound = bvFromU64(tblIt->second.size, cmpW);
+      std::string okRead = "(and (= " + args[1] + "_k " + bvOnes(*idxW) +
+                           ") (bvult " + cmpIdx + " " + bound + "))";
+      std::string rawV = "(select " + args[0] + "_v " + normIdx + ")";
+      std::string rawK = "(select " + args[0] + "_k " + normIdx + ")";
+      std::string rawZ =
+          "(bvand (select " + args[0] + "_z " + normIdx + ") (bvnot " + rawK + "))";
+      vExpr = "(ite " + okRead + " " + rawV + " " + bvZeros(width) + ")";
+      kExpr = "(ite " + okRead + " " + rawK + " " + bvZeros(width) + ")";
+      zExpr = "(ite " + okRead + " " + rawZ + " " + bvZeros(width) + ")";
+      opcode = "table_read";
+      marksAllInterpreted = false;
+      interpretedTerms.insert(args[1]);
+      crossBitTerms.insert(args[1]);
     } else {
       return op.emitOpError("unsupported four-state SMT expression");
     }
@@ -617,8 +707,6 @@ class StepEmitter {
     bool isBitwiseHomomorphic = false;
 
     if (fourState) {
-      if (isa<ac::TableReadOp>(op))
-        return op.emitOpError("four-state SMT does not abstract Table reads");
       if (failed(computeFourState(op, *width, args, name, opcode, attrs,
                                   marksAllArgsInterpreted,
                                   isBitwiseHomomorphic)))
@@ -814,27 +902,57 @@ class StepEmitter {
           if (found == terms.end())
             return step.emitOpError("unavailable SMT write value");
           if (Value idxVal = write.getIndex()) {
-            if (!stateIsTable[slotIdx] || fourState)
+            if (!stateIsTable[slotIdx])
               return step.emitOpError(
-                  "indexed SMT write requires a two-state Table variable");
+                  "indexed SMT write requires a Table state variable");
             auto idxFound = terms.find(idxVal);
             auto idxW =
                 hardware.getPackedWidth(idxVal.getType(), {}, &step);
             if (idxFound == terms.end() || failed(idxW))
               return step.emitOpError("unavailable SMT Table write index");
             const TableMeta meta = stateTables[committed[slotIdx]];
-            std::string normIdx =
-                resizeIndexExpr(idxFound->second, *idxW, meta.indexWidth);
             unsigned cmpW = std::max<unsigned>(*idxW, meta.indexWidth + 1);
-            std::string cmpIdx =
-                resizeIndexExpr(idxFound->second, *idxW, cmpW);
             std::string bound = bvFromU64(meta.size, cmpW);
             std::string storeTerm = "v" + std::to_string(serial++);
-            body << "(define-fun " << storeTerm << " () (Array (_ BitVec "
-                 << meta.indexWidth << ") (_ BitVec " << meta.elementWidth
-                 << ")) (ite (bvult " << cmpIdx << " " << bound << ") (store "
-                 << slot << " " << normIdx << " " << found->second << ") "
-                 << slot << "))\n";
+            if (!fourState) {
+              std::string normIdx =
+                  resizeIndexExpr(idxFound->second, *idxW, meta.indexWidth);
+              std::string cmpIdx =
+                  resizeIndexExpr(idxFound->second, *idxW, cmpW);
+              body << "(define-fun " << storeTerm << " () (Array (_ BitVec "
+                   << meta.indexWidth << ") (_ BitVec " << meta.elementWidth
+                   << ")) (ite (bvult " << cmpIdx << " " << bound << ") (store "
+                   << slot << " " << normIdx << " " << found->second << ") "
+                   << slot << "))\n";
+            } else {
+              std::string normIdx = resizeIndexExpr(idxFound->second + "_v",
+                                                    *idxW, meta.indexWidth);
+              std::string cmpIdx =
+                  resizeIndexExpr(idxFound->second + "_v", *idxW, cmpW);
+              std::string idxKnown =
+                  "(= " + idxFound->second + "_k " + bvOnes(*idxW) + ")";
+              std::string inB = "(bvult " + cmpIdx + " " + bound + ")";
+              std::string arrSort = "(Array (_ BitVec " +
+                                    std::to_string(meta.indexWidth) +
+                                    ") (_ BitVec " +
+                                    std::to_string(meta.elementWidth) + "))";
+              std::string zeroArr =
+                  "((as const " + arrSort + ") " + bvZeros(meta.elementWidth) +
+                  ")";
+              body << "(define-fun " << storeTerm << "_v () " << arrSort
+                   << " (ite " << idxKnown << " (ite " << inB << " (store "
+                   << slot << "_v " << normIdx << " " << found->second << "_v) "
+                   << slot << "_v) " << zeroArr << "))\n";
+              body << "(define-fun " << storeTerm << "_k () " << arrSort
+                   << " (ite " << idxKnown << " (ite " << inB << " (store "
+                   << slot << "_k " << normIdx << " " << found->second << "_k) "
+                   << slot << "_k) " << zeroArr << "))\n";
+              body << "(define-fun " << storeTerm << "_z () " << arrSort
+                   << " (ite " << idxKnown << " (ite " << inB << " (store "
+                   << slot << "_z " << normIdx << " (bvand " << found->second
+                   << "_z (bvnot " << found->second << "_k))) " << slot
+                   << "_z) " << zeroArr << "))\n";
+            }
             interpretedTerms.insert(idxFound->second);
             crossBitTerms.insert(idxFound->second);
             selectEdges.push_back({storeTerm, found->second, slot});
@@ -958,18 +1076,18 @@ public:
       std::string name = var.getSymName().str();
       if (auto tableType =
               dyn_cast<ac::TableType>(var.getInitial().getType())) {
-        if (fourState || tableType.getShape().size() != 1 ||
+        if (tableType.getShape().size() != 1 ||
             !isa<ac::BitsType>(tableType.getElementType()))
           return var.emitOpError(
-              "SMT Table requires two-state rank-1 scalar Bits elements");
+              "SMT Table requires rank-1 scalar Bits elements");
         auto splat = var.getInitial().getDefiningOp<ac::TableSplatOp>();
         auto literal = splat
                            ? splat.getInput().getDefiningOp<ac::BitsConstant4Op>()
                            : ac::BitsConstant4Op();
-        if (!literal ||
-            literal.getPattern().find_first_not_of("01") != StringRef::npos)
+        if (!literal || (!fourState && literal.getPattern().find_first_not_of(
+                                           "01") != StringRef::npos))
           return var.emitOpError(
-              "SMT Table requires a known constant4 table.splat initializer");
+              "SMT Table requires a constant4 table.splat initializer");
         auto tableSize = hardware.getTableSize(tableType, {}, var);
         auto elemW =
             hardware.getPackedWidth(tableType.getElementType(), {}, var);
@@ -985,9 +1103,21 @@ public:
         stateTables[committed.back()] = meta;
         for (StringRef prefix : {"q_", "n_", "init_"})
           declareTable(prefix.str() + name, meta);
-        body << "(assert (= init_" << name << " ((as const (Array (_ BitVec "
-             << idxW << ") (_ BitVec " << *elemW << "))) #b"
-             << literal.getPattern() << ")))\n";
+        if (!fourState) {
+          body << "(assert (= init_" << name << " ((as const (Array (_ BitVec "
+               << idxW << ") (_ BitVec " << *elemW << "))) #b"
+               << literal.getPattern() << ")))\n";
+        } else {
+          auto planes = decodePattern4(literal.getPattern());
+          std::string arrSort = "(Array (_ BitVec " + std::to_string(idxW) +
+                                ") (_ BitVec " + std::to_string(*elemW) + "))";
+          body << "(assert (= init_" << name << "_v ((as const " << arrSort
+               << ") #b" << planes.v << ")))\n";
+          body << "(assert (= init_" << name << "_k ((as const " << arrSort
+               << ") #b" << planes.k << ")))\n";
+          body << "(assert (= init_" << name << "_z ((as const " << arrSort
+               << ") #b" << planes.z << ")))\n";
+        }
         recordLeafDigest(committed.back(), "table_state", *elemW,
                          std::to_string(*tableSize) + ":" +
                              literal.getPattern().str());
@@ -1082,10 +1212,17 @@ public:
     }
 
     for (auto [index, value] : llvm::enumerate(candidate)) {
-      if (stateIsTable[index])
-        body << "(assert (= n_" << stateNames[index] << " " << value << "))\n";
-      else
+      if (stateIsTable[index]) {
+        if (!fourState) {
+          body << "(assert (= n_" << stateNames[index] << " " << value << "))\n";
+        } else {
+          for (StringRef plane : {"_v", "_k", "_z"})
+            body << "(assert (= n_" << stateNames[index] << plane << " "
+                 << value << plane << "))\n";
+        }
+      } else {
         equationScalar("n_" + stateNames[index], value);
+      }
       if (graph)
         graph->next[stateNames[index]] = value;
     }

@@ -97,17 +97,25 @@ readCallableSyntax(const AstNode &declaration, LexicalBindings bindings,
   auto formals = declaration.child("args");
   if (!localRule && !formals.array("defaults").empty())
     return emitError() << "only autonomous local Rules accept hardware default bindings";
-  CapturedCallableSyntax result{marker, {}, {}};
+  CapturedCallableSyntax result{marker, {}, {}, {}};
   if (decorator.kind() != "Call")
     return result;
   if (!decorator.array("args").empty() || decorator.array("keywords").empty())
-    return emitError() << "Rule/Method decorator accepts guard=lambda";
+    return emitError() << "Rule/Method decorator accepts guard=lambda or contract={...}";
   for (size_t i = 0; i < decorator.array("keywords").size(); ++i) {
     auto keyword = decorator.item("keywords", i);
     StringRef name = keyword.string("arg");
     if (name == "guard" && !result.guard)
       result.guard = keyword.child("value");
-    else if (name == "after")
+    else if (name == "contract" && !result.contract) {
+      auto contractNode = keyword.child("value");
+      if (contractNode.kind() != "Dict" ||
+          contractNode.array("keys").size() !=
+              contractNode.array("values").size())
+        return emitError()
+               << "Rule/Method contract must be a literal dictionary";
+      result.contract = contractNode;
+    } else if (name == "after")
       return emitError() << "source after is retired; independent Rules read current state";
     else
       return emitError() << "duplicate or unsupported Rule/Method decorator option";

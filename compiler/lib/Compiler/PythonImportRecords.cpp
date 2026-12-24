@@ -68,6 +68,7 @@ enum class SourceIndexAdmission { Proved, Deferred };
 struct ModuleDecl {
   AstNode node;
   DictionaryAttr executionModel;
+  DictionaryAttr formalContract;
   FlatSymbolRefAttr symbol;
   SmallVector<Parameter> parameters;
   ArrayAttr references;
@@ -2562,37 +2563,74 @@ FailureOr<ModuleDecl> Importer::signature(const AstNode &node) {
     if (decorator.kind() != "Call" ||
         !intrinsic(decorator.child("func"), "module")) continue;
     if (!decorator.array("args").empty() ||
-        decorator.array("keywords").size() != 1 ||
-        decorator.item("keywords", 0).string("arg") != "execution")
-      return error() << "@module accepts only an execution=literal model contract";
-    auto contract = decorator.item("keywords", 0).child("value");
-    if (contract.kind() != "Dict" ||
-        contract.array("keys").size() != contract.array("values").size())
-      return error() << "execution model contract must be a literal dictionary";
-    SmallVector<NamedAttribute> fields;
-    llvm::StringSet<> seen;
-    for (size_t j = 0; j < contract.array("keys").size(); ++j) {
-      auto key = dyn_cast_or_null<StringAttr>(contract.item("keys", j).get("value"));
-      auto value = contract.item("values", j).get("value");
-      if (auto encoded = dyn_cast_or_null<DictionaryAttr>(value)) {
-        auto text = encoded.getAs<StringAttr>("integer");
-        uint64_t scalar = 0;
-        if (!text || encoded.size() != 1 || text.getValue().getAsInteger(10, scalar) || scalar > 65535)
-          return error() << "execution integers require a finite nonnegative literal";
-        value = b.getI64IntegerAttr(scalar);
+        decorator.array("keywords").empty() ||
+        decorator.array("keywords").size() > 2)
+      return error() << "@module accepts only execution= and/or contract= literal dictionaries";
+    llvm::StringSet<> seenModKw;
+    for (size_t kwIdx = 0; kwIdx < decorator.array("keywords").size(); ++kwIdx) {
+      StringRef kwName = decorator.item("keywords", kwIdx).string("arg");
+      if (!seenModKw.insert(kwName).second ||
+          (kwName != "execution" && kwName != "contract"))
+        return error() << "@module accepts only distinct execution= and contract= keywords";
+      auto dictNode = decorator.item("keywords", kwIdx).child("value");
+      if (dictNode.kind() != "Dict" ||
+          dictNode.array("keys").size() != dictNode.array("values").size())
+        return error() << "@module " << kwName << " must be a literal dictionary";
+      if (kwName == "execution") {
+        SmallVector<NamedAttribute> fields;
+        llvm::StringSet<> seen;
+        for (size_t j = 0; j < dictNode.array("keys").size(); ++j) {
+          auto key = dyn_cast_or_null<StringAttr>(dictNode.item("keys", j).get("value"));
+          auto value = dictNode.item("values", j).get("value");
+          if (auto encoded = dyn_cast_or_null<DictionaryAttr>(value)) {
+            auto text = encoded.getAs<StringAttr>("integer");
+            uint64_t scalar = 0;
+            if (!text || encoded.size() != 1 || text.getValue().getAsInteger(10, scalar) || scalar > 65535)
+              return error() << "execution integers require a finite nonnegative literal";
+            value = b.getI64IntegerAttr(scalar);
+          }
+          if (auto integer = dyn_cast_or_null<ac::MathIntAttr>(value)) {
+            uint64_t scalar = 0;
+            if (integer.getValue().getValue().getAsInteger(10, scalar) || scalar > 65535)
+              return error() << "execution integer exceeds the finite model contract";
+            value = b.getI64IntegerAttr(scalar);
+          }
+          if (!key || !seen.insert(key.getValue()).second ||
+              (!isa_and_nonnull<StringAttr>(value) && !isa_and_nonnull<IntegerAttr>(value)))
+            return error() << "execution fields require unique literal keys and string/integer values";
+          fields.push_back(b.getNamedAttr(key.getValue(), value));
+        }
+        result.executionModel = b.getDictionaryAttr(fields);
+      } else {
+        SmallVector<NamedAttribute> cFields;
+        llvm::StringSet<> cSeen;
+        for (size_t j = 0; j < dictNode.array("keys").size(); ++j) {
+          auto key = dyn_cast_or_null<StringAttr>(dictNode.item("keys", j).get("value"));
+          if (!key || !cSeen.insert(key.getValue()).second)
+            return error() << "contract fields require unique literal string keys";
+          auto valNode = dictNode.item("values", j);
+          if (valNode.kind() == "Constant") {
+            auto lit = valNode.get("value");
+            if (!isa_and_nonnull<StringAttr, BoolAttr, DictionaryAttr>(lit))
+              return error() << "contract scalar value must be a literal string, bool or int";
+            cFields.push_back(b.getNamedAttr(key.getValue(), lit));
+          } else if (valNode.kind() == "List" || valNode.kind() == "Tuple") {
+            SmallVector<Attribute> seqItems;
+            for (size_t m = 0; m < valNode.array("elts").size(); ++m) {
+              auto itemAttr = dyn_cast_or_null<StringAttr>(
+                  valNode.item("elts", m).get("value"));
+              if (!itemAttr)
+                return error() << "contract list/tuple items must be literal strings";
+              seqItems.push_back(itemAttr);
+            }
+            cFields.push_back(b.getNamedAttr(key.getValue(), b.getArrayAttr(seqItems)));
+          } else {
+            return error() << "contract values must be literal strings, scalars or string sequences";
+          }
+        }
+        result.formalContract = b.getDictionaryAttr(cFields);
       }
-      if (auto integer = dyn_cast_or_null<ac::MathIntAttr>(value)) {
-        uint64_t scalar = 0;
-        if (integer.getValue().getValue().getAsInteger(10, scalar) || scalar > 65535)
-          return error() << "execution integer exceeds the finite model contract";
-        value = b.getI64IntegerAttr(scalar);
-      }
-      if (!key || !seen.insert(key.getValue()).second ||
-          (!isa_and_nonnull<StringAttr>(value) && !isa_and_nonnull<IntegerAttr>(value)))
-        return error() << "execution fields require unique literal keys and string/integer values";
-      fields.push_back(b.getNamedAttr(key.getValue(), value));
     }
-    result.executionModel = b.getDictionaryAttr(fields);
   }
   result.system = hasDecorator(node, "system");
   result.methodOwner = methodOwnerNames.contains(node.string("name"));

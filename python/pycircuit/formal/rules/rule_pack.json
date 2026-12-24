@@ -1,0 +1,179 @@
+{
+  "schema": "pycircuit-stateful-rule-pack-v1",
+  "hw_model": {
+    "package": "pyc-hw-model",
+    "path": "formal-model/PycHwModel",
+    "lean_toolchain": "leanprover/lean4:v4.15.0",
+    "semantics": "four_state_3plane_vkz",
+    "allowed_core_axioms": [
+      "propext",
+      "Classical.choice",
+      "Quot.sound"
+    ]
+  },
+  "rules": [
+    {
+      "rule_id": "shift_to_ring_fifo",
+      "title": "Shift-Register FIFO to Pointer-Addressed Unreset Ring Buffer",
+      "category": "spatial_state_reencoding",
+      "lean_module": "PycHwModel.Rules.ShiftToRing",
+      "lean_theorem": "PycHwModel.Rules.shift_to_ring_refines",
+      "parameters": {
+        "N": {
+          "type": "int",
+          "min": 2,
+          "description": "FIFO slot capacity"
+        },
+        "W": {
+          "type": "int",
+          "min": 1,
+          "description": "Packed payload bitwidth"
+        }
+      },
+      "supported_hooks": [
+        "sync_clear",
+        "simultaneous_push_pop"
+      ],
+      "allowed_rewrite_policies": [
+        "lockstep",
+        "elastic"
+      ],
+      "requires": {
+        "structural": [
+          "fifo_head_read_only",
+          "contiguous_shift_chain",
+          "single_push_pop_port"
+        ],
+        "semantic": [
+          "count_bounded_by_N",
+          "no_overflow_on_push",
+          "no_underflow_on_pop",
+          "valid_slots_contiguous_if_present"
+        ]
+      },
+      "relation": {
+        "kind": "shift_ring_modulo_bisimulation",
+        "predicates": [
+          "is_known(old.count) && is_known(new.count) && old.count == new.count",
+          "new.count <= N && new.head < N",
+          "new.tail == (new.head + new.count) % N",
+          "forall i in [0, N): (i < new.count) => case_eq(old.slot[i], new.mem[(new.head + i) % N])"
+        ]
+      },
+      "cost_model": {
+        "pdk_calibration": "ASAP7 7nm SLVT TT (1211 Yosys 0.69 + OpenROAD 26Q4 + Icarus 13.0 VCD)",
+        "min_depth_balanced": 8,
+        "min_depth_fmax": 16,
+        "min_payload_width": 4,
+        "calibration_points": [
+          {
+            "N": 8,
+            "W": 32,
+            "area_delta_pct": -2.49,
+            "fmax_delta_pct": -7.37,
+            "toggle_reduction_pct": 61.61
+          },
+          {
+            "N": 16,
+            "W": 32,
+            "area_delta_pct": -3.12,
+            "fmax_delta_pct": 14.9,
+            "toggle_reduction_pct": 70.0
+          },
+          {
+            "N": 32,
+            "W": 32,
+            "area_delta_pct": 3.43,
+            "fmax_delta_pct": 1.08,
+            "toggle_reduction_pct": 82.4
+          },
+          {
+            "N": 64,
+            "W": 32,
+            "area_delta_pct": -5.44,
+            "fmax_delta_pct": -11.2,
+            "toggle_reduction_pct": 76.47
+          }
+        ]
+      }
+    },
+    {
+      "rule_id": "mask_isolated_unreset_table",
+      "title": "Full-Reset/Splat-Flushed Table to Mask-Isolated Unreset 1R1W Table",
+      "category": "four_state_x_isolation_reset_elimination",
+      "lean_module": "PycHwModel.Rules.MaskIsolatedTable",
+      "lean_theorem": "PycHwModel.Rules.mask_isolated_table_refines",
+      "parameters": {
+        "N": {
+          "type": "int",
+          "min": 2,
+          "description": "Number of table rows"
+        },
+        "W": {
+          "type": "int",
+          "min": 1,
+          "description": "Unreset payload bitwidth per row"
+        }
+      },
+      "supported_hooks": [
+        "epoch_clear",
+        "sync_flush",
+        "unreset_sram_unlock"
+      ],
+      "allowed_rewrite_policies": [
+        "lockstep",
+        "elastic"
+      ],
+      "requires": {
+        "structural": [
+          "table_has_zero_init_or_splat_clear",
+          "companion_valid_bitmap_exists",
+          "all_table_reads_masked_by_bitmap"
+        ],
+        "semantic": [
+          "mask_always_four_state_known",
+          "clear_zeros_mask",
+          "table_write_dominates_mask_set",
+          "masked_read_blocks_x_propagation"
+        ]
+      },
+      "relation": {
+        "kind": "mask_guarded_four_state_x_isolation",
+        "predicates": [
+          "is_known(old.mask) && is_known(new.mask) && case_eq(old.mask, new.mask)",
+          "forall idx in [0, N): (bit(new.mask, idx) == 1) => case_eq(old.table[idx], new.table[idx])",
+          "forall idx in [0, N): (bit(new.mask, idx) == 0) => new.table[idx] is unconstrained 4-state X/Z"
+        ]
+      },
+      "cost_model": {
+        "pdk_calibration": "ASAP7 7nm SLVT TT (1211 Yosys 0.69 + OpenROAD 26Q4 + Icarus 13.0 4-State)",
+        "min_depth_balanced": 4,
+        "min_depth_fmax": 4,
+        "min_table_bits_balanced": 64,
+        "calibration_points": [
+          {
+            "N": 8,
+            "W": 32,
+            "area_delta_pct": 3.03,
+            "fmax_delta_pct": 20.53,
+            "four_state_no_x_leak": true
+          },
+          {
+            "N": 32,
+            "W": 32,
+            "area_delta_pct": 1.09,
+            "fmax_delta_pct": 14.43,
+            "four_state_no_x_leak": true
+          },
+          {
+            "N": 64,
+            "W": 32,
+            "area_delta_pct": 0.58,
+            "fmax_delta_pct": 9.06,
+            "four_state_no_x_leak": true
+          }
+        ]
+      }
+    }
+  ]
+}

@@ -37,6 +37,7 @@ and retired compiler paths are absent from the active tree.
 | `compiler/` | Native MLIR compiler, common hardware IR and both emitters. | [Compiler pipeline](../architecture/compiler-pipeline.md) |
 | `docs/` | Current guides, language reference, branding and preserved contract history. | [Documentation home](../index.md) |
 | `examples/` | Flat, independently buildable hardware designs and their verification assets. | [Example catalog](https://github.com/PTO-ISA/pyCircuit/blob/main/examples/README.md) |
+| `formal-model/` | Standalone Lean 4 hardware semantics kernel (`PycHwModel`), parameterized stateful rewrite soundness theorems, and differential four-state CLI oracle (`pyc-fourstate-oracle`). | [Compiler pipeline](../architecture/compiler-pipeline.md) |
 | `include/` | Installed C++ Runtime interfaces/templates and standard Verilog storage leaves. | [Runtime semantics](../architecture/simulation.md) |
 | `packaging/` | SDK identity, relocation, platform/release validation and wheel assembly. | [Build profiles](../getting-started/installation.md) |
 | `python/` | The single importable `pycircuit` package, directly under `python/`. | [Source-unit workflow](source-unit-workflow.md) |
