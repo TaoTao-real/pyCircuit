@@ -359,3 +359,7 @@ WSE-Lite 通过源节点的 L 位写入自身副本。PR393 示例另做本地�
 | [tests/](tests/) | 组件测试、[两轮 FFN 检查](tests/ffn.py)和[归约与广播检查](tests/reduction.py) |
 | [scripts/](scripts/) | 构建环境和命令日志 |
 | `build/` | 生成源码、可执行文件和日志，均不进入版本库 |
+
+### Proof-Authorized Macro-Step Mode (`--fast`)
+
+Pass `--fast [--workers N]` to `build/behavioral/wse-task` to execute interior streaming intervals via compiler-synthesized `SimSystem::StepUpTo` while preserving cycle-exact boundary handshakes, `checker.hpp` assertions, `Statistics` counters, and byte-identical `--trace` Chrome/Perfetto JSON output.

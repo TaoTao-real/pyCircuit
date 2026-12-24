@@ -27,7 +27,7 @@ struct Simulation {
   Inputs pins{};
   Mask cycles = 0;
   std::array<unsigned, 8> epochs{};
-  Simulation() {
+  explicit Simulation(std::size_t workers = 1) : dut(workers) {
     dut.system().Build();
     dut.system().Reset();
     for (auto port : requests)
@@ -54,6 +54,15 @@ struct Simulation {
   void commit() {
     edge(true);
     ++cycles;
+  }
+  std::size_t step_up_to(Mask budget) {
+    dut.drive(pins);
+    auto win = dut.system().StepUpTo(budget);
+    check(win.status == gfsim::SimStepResult::Running &&
+              win.completedSamples >= 1,
+          "macro-step execution failed");
+    cycles += win.completedSamples;
+    return win.completedSamples;
   }
   void issue(Command cmd) {
     pins.command = decltype(pins.command)::known(cmd);
@@ -221,6 +230,172 @@ void run_round(Simulation &sim, const Round &r, const Image &image,
   throw std::runtime_error("round timeout");
 }
 
+
+void run_round_fast(Simulation &sim, const Round &r, const Image &image,
+                    Swimlanes *lanes) {
+  Trace trace(r, image);
+  std::array<Monitor, nodes> monitors{};
+  Statistics stats;
+  auto &epoch = sim.epochs[r.opcode];
+  Command launch{};
+  launch.kind = Bits<2>{3};
+  launch.schedule.members = Bits<nodes>{r.compute_members};
+  auto members = r.participants();
+  Mask bound = image.deadline;
+  for (auto &a : r.adds)
+    bound = std::max(bound, (Mask{a.bytes} + payload - 1) / payload);
+  const Mask limit = bound + 3 * nodes + 16;
+  launch.opcode = Bits<3>{r.opcode};
+  unsigned next_epoch = epoch == 255 ? 1 : epoch + 1;
+  if (lanes)
+    lanes->begin(sim.cycles, r.opcode, next_epoch);
+  sim.issue(launch);
+  Mask accepted = 0, done = 0, elapsed = 0;
+  unsigned tick = 0;
+  Bits<links> previous{};
+  bool cleared_requests = false;
+
+  while (elapsed < limit) {
+    Mask budget = 1;
+    if (accepted != members) {
+      for (unsigned n = 0; n < nodes; ++n) {
+        bool offer =
+            (members & bit(n)) && !(accepted & bit(n)) && elapsed >= 3 * n;
+        sim.pins.*requests[n] = decltype(sim.pins.task0)::known(
+            offer ? request(r, n) : types::TaskRequest{});
+      }
+    } else {
+      if (!cleared_requests) {
+        for (unsigned n = 0; n < nodes; ++n)
+          sim.pins.*requests[n] = decltype(sim.pins.task0)::known({});
+        cleared_requests = true;
+      }
+      budget = limit - elapsed;
+    }
+
+    const std::size_t stepped = sim.step_up_to(budget);
+    const Mask cycle_base = sim.cycles - stepped;
+    elapsed += stepped;
+
+    auto out = sim.dut.sample();
+    auto domain = value(out.result_0);
+    auto net = value(out.result_1);
+    check(!net.faults.value(), "unexpected fault during --fast round");
+
+    auto active = domain.pyc_72656c65617365.value();
+    unsigned sample_tick = 0;
+    if (active) {
+      sample_tick = static_cast<unsigned>(tick + stepped - 1);
+      check(accepted == members && domain.seen.value() == members &&
+                domain.tick.value() == sample_tick,
+            "misaligned launch or tick");
+      tick = static_cast<unsigned>(tick + stepped);
+    }
+    auto event = active ? trace.at(r, sample_tick) : Event{};
+    Bits<links> expected_readable = (stepped > 1) ? Bits<links>{} : previous;
+    check(net.injected.value() == event.injected && net.sent == event.sent &&
+              net.readable == expected_readable &&
+              net.delivered.value() == event.delivered,
+          "traffic mismatch tick=" + std::to_string(domain.tick.value()));
+    previous = net.sent;
+
+    if (stepped == 1) {
+      stats.network(domain, net, image);
+    } else {
+      if (domain.phase.value() == 0)
+        stats.barrier += stepped;
+      else if (domain.phase.value() == 1)
+        stats.prepare += stepped;
+      else if (domain.phase.value() == 2 &&
+               domain.tick.value() - (stepped - 1) < image.deadline) {
+        for (std::size_t i = 0; i < stepped; ++i) {
+          auto dom_i = domain;
+          dom_i.tick = Bits<32>{
+              static_cast<unsigned>(domain.tick.value() - (stepped - 1 - i))};
+          stats.network(dom_i, net, image);
+        }
+      }
+    }
+
+    if (lanes) {
+      auto rewind = [](types::Access acc, std::size_t back) {
+        if (acc.valid.value() && back > 0)
+          acc.addr =
+              Bits<32>{static_cast<unsigned>(acc.addr.value() - back * payload)};
+        return acc;
+      };
+      if (stepped == 1) {
+        lanes->network(cycle_base, domain, net);
+      } else {
+        for (std::size_t i = 0; i < stepped; ++i) {
+          const std::size_t back = stepped - 1 - i;
+          auto dom_i = domain;
+          dom_i.tick = Bits<32>{static_cast<unsigned>(domain.tick.value() - back)};
+          lanes->network(cycle_base + i, dom_i, net);
+          for (unsigned n = 0; n < nodes; ++n) {
+            auto sn = value(out.*statuses[n]);
+            if (back > 0) {
+              sn.compute.lhs = rewind(sn.compute.lhs, back);
+              sn.compute.rhs = rewind(sn.compute.rhs, back);
+              sn.compute.issue = rewind(sn.compute.issue, back);
+              sn.compute.write_req = rewind(sn.compute.write_req, back);
+              sn.compute.write_done = rewind(sn.compute.write_done, back);
+            }
+            bool sink = r.operation && !r.tasks[n].rows;
+            lanes->node(cycle_base + i, n, sn, false, false, false, sink);
+          }
+        }
+      }
+    }
+
+    for (unsigned n = 0; n < nodes; ++n) {
+      auto s = value(out.*statuses[n]);
+      bool accept =
+          s.ready.value() && value(sim.pins.*requests[n]).valid.value();
+      if (accept)
+        accepted |= bit(n);
+      if (!tick && !active && (members & bit(n)))
+        check(s.epoch.value() == epoch && !s.rx_posted.value(),
+              "premature epoch or RX");
+      bool inject = net.injected.value() & bit(n);
+      bool sink = r.operation && !r.tasks[n].rows;
+      if (lanes && stepped == 1)
+        lanes->node(cycle_base, n, s, accept, inject,
+                    net.delivered.value() & bit(n), sink);
+      if (stepped == 1) {
+        stats.node(s, monitors[n], r.tasks[n], inject, sink);
+      } else {
+        if (s.compute.write_done.valid.value())
+          stats.added += Mask{s.compute.write_done.size.value()} * stepped;
+        stats.occupancy +=
+            (monitors[n].tx_depth + (monitors[n].queued.size != 0)) * stepped;
+        stats.peak = std::max(
+            {stats.peak, Mask{monitors[n].tx_depth},
+             Mask{monitors[n].queued.size != 0}});
+      }
+      check_compute(s, r.adds[n], active ? sample_tick : 0);
+      monitors[n].observe(s, r.tasks[n], inject, event.landing[n], sink);
+      if (s.done.value()) {
+        check(s.rx_posted.value() && s.epoch.value() == next_epoch &&
+                  s.rx_bytes.value() == r.expected[n],
+              "premature completion");
+        done |= bit(n);
+      }
+    }
+
+    if (domain.retire.value()) {
+      check(tick && done == members && net.empty.value(),
+            "premature retirement");
+      if (lanes)
+        lanes->retire(cycle_base + stepped - 1, image);
+      epoch = next_epoch;
+      stats.report(r.opcode, epoch, elapsed);
+      return;
+    }
+  }
+  throw std::runtime_error("round timeout");
+}
+
 void check_failure() {
   Round bad{1, 0, 0, 3};
   bad.tasks[0] = {0xe, 0, 0, 1, 4, 4, 4};
@@ -245,20 +420,26 @@ int main(int argc, char **argv) {
     }
     std::filesystem::path tasks, calendar;
     const char *output = nullptr;
-    for (int i = 1; i < argc; i += 2) {
+    bool fast = false;
+    std::size_t workers = 1;
+    for (int i = 1; i < argc; ++i) {
       std::string_view option = argv[i];
-      if (i + 1 < argc && option == "--case" && tasks.empty())
-        tasks = std::filesystem::path(argv[i + 1]) / "workload.tsv";
+      if (option == "--fast")
+        fast = true;
+      else if (i + 1 < argc && option == "--workers")
+        workers = std::stoul(argv[++i]);
+      else if (i + 1 < argc && option == "--case" && tasks.empty())
+        tasks = std::filesystem::path(argv[++i]) / "workload.tsv";
       else if (i + 1 < argc && option == "--tasks" && tasks.empty())
-        tasks = argv[i + 1];
+        tasks = argv[++i];
       else if (i + 1 < argc && option == "--calreg" && calendar.empty())
-        calendar = argv[i + 1];
+        calendar = argv[++i];
       else if (i + 1 < argc && option == "--trace" && !output)
-        output = argv[i + 1];
+        output = argv[++i];
       else
         throw std::runtime_error(
-            "usage: wse-task [--case dir | --tasks file] [--calreg file] "
-            "[--trace file.json] | --check-fault");
+            "usage: wse-task [--fast] [--workers N] [--case dir | --tasks file] "
+            "[--calreg file] [--trace file.json] | --check-fault");
     }
     if (tasks.empty())
       tasks = "workloads/ffn_allgather/workload.tsv";
@@ -276,7 +457,7 @@ int main(int argc, char **argv) {
       lanes.emplace(output);
     }
     auto start = std::chrono::steady_clock::now();
-    Simulation sim;
+    Simulation sim(workers);
     Mask setup_cycles = 0;
     unsigned load = 0;
     const Image local{};
@@ -297,7 +478,10 @@ int main(int argc, char **argv) {
       auto &round = rounds[i];
       const Image &image =
           round.members ? loads[load - 1].images.at(round.opcode) : local;
-      run_round(sim, round, image, lanes ? &*lanes : nullptr);
+      if (fast)
+        run_round_fast(sim, round, image, lanes ? &*lanes : nullptr);
+      else
+        run_round(sim, round, image, lanes ? &*lanes : nullptr);
     }
     if (lanes)
       lanes->finish();
