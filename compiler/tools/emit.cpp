@@ -71,6 +71,16 @@ bool operationNeedsFourState(
     return false;
   if (!analysis)
     return true;
+  if (auto tableType =
+          dyn_cast<acir::ac::TableType>(lookup.getInput().getType());
+      tableType && isa<acir::ac::BitsType>(lookup.getIndex().getType())) {
+    auto tableSize = analysis->getTableSize(tableType, {}, lookup);
+    auto idxWidth =
+        analysis->getPackedWidth(lookup.getIndex().getType(), {}, lookup);
+    if (succeeded(tableSize) && succeeded(idxWidth) && *idxWidth < 64 &&
+        (uint64_t{1} << *idxWidth) <= *tableSize)
+      return false;
+  }
   auto inRange = acir::ac::isKnownInRangeTableSelection(
       lookup.getInput(), lookup.getIndex(), *analysis, {}, lookup);
   return failed(inRange) || !*inRange;
@@ -84,6 +94,15 @@ bool structuredNeedsFourState(ModuleOp package,
     auto module = definition.module;
     definitions.try_emplace(module.getSymName(), &definition);
   }
+  acir::gfir::RootOp rootOp = program.root;
+  auto resetPolicy = rootOp.getExecutionPolicyAttr();
+  auto resetAttr =
+      resetPolicy ? resetPolicy.getAs<StringAttr>("reset") : StringAttr();
+  StringRef resetSemantics =
+      resetAttr ? resetAttr.getValue() : StringRef("strict");
+  const bool strictManagedModuleRoot =
+      rootOp.getKind() == "module" && resetSemantics == "strict" &&
+      !program.definitions[program.rootIndex].explicitDomains;
   llvm::DenseSet<Operation *> reached;
   SmallVector<const acir::gfir::StructuredDefinition *> pending{
       &program.definitions[program.rootIndex]};
@@ -93,8 +112,9 @@ bool structuredNeedsFourState(ModuleOp package,
     if (!reached.insert(module).second)
       continue;
     if (definition.hasChecks() ||
-        (definition.clocked && (!definition.clocked->fifos.empty() ||
-                                !definition.clocked->memories.empty())))
+        (definition.clocked &&
+         (!definition.clocked->memories.empty() ||
+          (!strictManagedModuleRoot && !definition.clocked->fifos.empty()))))
       return true;
     auto result = module.walk([&](Operation *operation) {
       if (operationNeedsFourState(operation, &analysis))
