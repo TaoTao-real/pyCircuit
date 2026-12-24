@@ -240,17 +240,6 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
       needed.push_back(output.wire);
   if (definition.clocked) {
     const auto &plan = *definition.clocked;
-    if (needsDomain(plan)) {
-      out << "    const auto pyc_sample = pyc_domain.evaluate(pyc_clock, pyc_reset);\n";
-      if (definition.hasChecks())
-        out << "    pyc_sampling_fault = pyc_sample.fault;\n";
-      if (llvm::any_of(plan.rules, [](const gfir::StructuredRule &rule) {
-            return rule.sampled || rule.resultUses.empty() || rule.afterSnapshot;
-          }))
-        out << "    const bool pyc_active = " << activeSample << ";\n";
-    }
-    if (auto found = nativeTables.find(definition.module); found != nativeTables.end())
-      out << found->second.preparation;
     for (unsigned index = 0; index < plan.rules.size(); ++index)
       needed.push_back(definition.wires.size() + index);
     auto needInputs = [&](gfir::CallOp call) {
@@ -298,6 +287,22 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
     planRootSampleOutputs(needed);
     for (unsigned index : rootSampleOutputs.set_bits())
       needed.push_back(definition.outputs[index].wire);
+  }
+  if (failed(emitQuiescenceEntryFastPath(out, module, needed)))
+    return failure();
+  if (definition.clocked) {
+    const auto &plan = *definition.clocked;
+    if (needsDomain(plan)) {
+      out << "    const auto pyc_sample = pyc_domain.evaluate(pyc_clock, pyc_reset);\n";
+      if (definition.hasChecks())
+        out << "    pyc_sampling_fault = pyc_sample.fault;\n";
+      if (llvm::any_of(plan.rules, [](const gfir::StructuredRule &rule) {
+            return rule.sampled || rule.resultUses.empty() || rule.afterSnapshot;
+          }))
+        out << "    const bool pyc_active = " << activeSample << ";\n";
+    }
+    if (auto found = nativeTables.find(definition.module); found != nativeTables.end())
+      out << found->second.preparation;
   }
   // When every demand is an edge-only Rule, even constructing its frame
   // and evaluating captures can wait. Keep clock history in the transaction.
@@ -364,6 +369,7 @@ LogicalResult BehavioralEmitter::emitTemporalWork(
     out << "    pyc_pending_low = pyc_clock.isFullyKnown() && !pyc_clock.value().toBool();\n";
   if (definition.hasChecks())
     out << "    pyc_checks_valid = true;\n";
+  emitQuiescenceExitCapture(out, module);
   return success();
 }
 
@@ -539,13 +545,44 @@ LogicalResult BehavioralEmitter::prepareMemory(
 
 LogicalResult BehavioralEmitter::emitLifecycle(
     raw_ostream &source, const gfir::StructuredDefinition &definition,
-    StringRef name, bool memoized, raw_ostream *header) {
+    StringRef name, bool memoized, raw_ostream *header, unsigned moduleIndex) {
   for (StringRef action : {"reset", "discard", "commit"}) {
     const bool inlineCommit = header && action == "commit";
     auto &out = inlineCommit ? *header : source;
     if (inlineCommit)
       out << "inline ";
     out << "void " << name << "::" << action << "() noexcept {\n";
+    if (action == "commit" && dirtyTrackable.test(moduleIndex)) {
+      if (stablePreparations.contains(definition.module))
+        out << "  pyc_reuse_prepared = pyc_pending_low;\n  pyc_pending_low = false;\n";
+      out << "  (void)pyc_commit_dirty();\n}\n";
+      continue;
+    }
+    if (statefulQuiescent.test(moduleIndex)) {
+      const bool hasDom = definition.clocked && needsDomain(*definition.clocked);
+      if (action == "reset") {
+        out << "  pyc_quiescent_ = false;\n"
+            << "  pyc_armed_quiescent_ = false;\n"
+            << "  pyc_clock_only_ = false;\n"
+            << "  pyc_lazy_low_committed_ = false;\n"
+            << "  pyc_was_low_prepare_ = false;\n";
+        if (!hasDom)
+          out << "  pyc_local_clock_ = false;\n  pyc_next_local_clock_ = false;\n";
+      } else if (action == "discard") {
+        out << "  pyc_clock_only_ = false;\n"
+            << "  pyc_armed_quiescent_ = false;\n"
+            << "  pyc_was_low_prepare_ = false;\n";
+        if (!hasDom)
+          out << "  pyc_next_local_clock_ = pyc_local_clock_;\n";
+      }
+    }
+    if (auto it = combQuiescentPlans.find(moduleIndex);
+        it != combQuiescentPlans.end() && action == "reset") {
+      if (it->second.exactMemo)
+        out << "  pyc_comb_exact_valid_ = false;\n";
+      if (it->second.hasIdleDontCare)
+        out << "  pyc_comb_idle_valid_ = false;\n";
+    }
     if (stablePreparations.contains(definition.module))
       out << "  pyc_reuse_prepared = " << (action == "commit" ? "pyc_pending_low" : "false")
           << ";\n  pyc_pending_low = false;\n";
