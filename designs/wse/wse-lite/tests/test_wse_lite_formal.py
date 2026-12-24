@@ -83,3 +83,78 @@ def test_router_and_mesh_ufbv_proofs_and_fault_rejection() -> None:
     assert buggy["passed"] is False
     by_name = {row["name"]: row for row in buggy["obligations"]}
     assert by_name["physical_vc_router_no_premature_multicast_pop"]["status"] == "SAT"
+
+
+def test_official_workloads_and_pertoken_decode_pass_cross_round_lifecycle(
+    tmp_path: Path,
+) -> None:
+    pytest.importorskip("z3")
+    if str(WSE_ROOT) not in sys.path:
+        sys.path.insert(0, str(WSE_ROOT))
+    from tools.pertoken import write_pertoken_case
+
+    collective_cases = (
+        "allreduce",
+        "allreduce_overlap",
+        "broadcast",
+        "collectives",
+        "ffn_allgather",
+    )
+    for name in collective_cases:
+        res = verifier.verify_cross_round_memory_lifecycle(
+            WSE_ROOT / "workloads" / name
+        )
+        assert res["passed"] is True, res
+
+    # Upstream workloads/multicast intentionally patches 2x80B (stride 96) at 1024 in round 1
+    # and reads 4x156B (stride 160) at 1024 in round 2 (reading unwritten gap byte 1104).
+    mcast_lc = verifier.verify_cross_round_memory_lifecycle(
+        WSE_ROOT / "workloads/multicast"
+    )
+    assert mcast_lc["passed"] is False
+    assert mcast_lc["violations"][0]["node"] == 17
+    assert mcast_lc["violations"][0]["round"] == 2
+
+    pt_dir = tmp_path / "single_token_decode2"
+    manifest = write_pertoken_case(pt_dir, layers=2, reload_interval=1)
+    assert manifest["row_count"] == 1
+    assert manifest["total_rounds"] == 14
+    static_res = verifier.verify_workload_case(pt_dir)
+    assert static_res["status"] == "PASS"
+
+    clean_lc = verifier.verify_cross_round_memory_lifecycle(pt_dir)
+    assert clean_lc["passed"] is True
+    assert clean_lc["mode"] == "explicit_full_lifecycle"
+    assert clean_lc["checked_final_outputs"] == 32
+
+    faulty_lc = verifier.verify_cross_round_memory_lifecycle(
+        pt_dir, inject_uninitialized_read_fault=True
+    )
+    assert faulty_lc["passed"] is False
+    assert faulty_lc["violations"][0]["kind"] == "uninitialized_read"
+    assert faulty_lc["violations"][0]["status"] == "SAT"
+
+
+def test_wse_lite_4state_no_x_leak_simulation_admission_and_fail_closed() -> None:
+    pytest.importorskip("z3")
+    clean = verifier.verify_gfir_x_free_and_single_edge_admission(WSE_ROOT)
+    assert clean["admission_granted"] is True
+    assert clean["module_proof_count"] >= 9
+
+    rejected = verifier.verify_gfir_x_free_and_single_edge_admission(
+        WSE_ROOT, inject_x_leak_fault=True
+    )
+    assert rejected["admission_granted"] is False
+    assert rejected["unlocks_profiles"] == []
+
+
+def test_stage2_stage3_macrostep_and_non_interference_certificate() -> None:
+    pytest.importorskip("z3")
+    if str(WSE_ROOT) not in sys.path:
+        sys.path.insert(0, str(WSE_ROOT))
+    from tools.prove_macrostep_and_stage2 import generate_stage2_3_certificate
+
+    cert = generate_stage2_3_certificate(WSE_ROOT)
+    assert cert["certificate_valid"] is True
+    assert len(cert["authorized_transforms"]) == 4
+    assert all(bool(v) for v in cert["negative_falsifications"].values())

@@ -844,6 +844,470 @@ def verify_all_official_workloads(wse_root: Path) -> list[dict[str, object]]:
     return [verify_workload_case(case) for case in cases]
 
 
+def _round_node_read_write_intervals(
+    spec: RoundSpec, node: int
+) -> tuple[list[tuple[str, int, int]], list[tuple[str, int, int]]]:
+    """Return exact (reads, writes) byte intervals (kind, lo, hi) for (round, node)."""
+
+    assert spec.tasks is not None and spec.adds is not None
+    reads: list[tuple[str, int, int]] = []
+    writes: list[tuple[str, int, int]] = []
+
+    own_tx = spec.tasks[node]
+    if own_tx.rows > 0:
+        for row_idx in range(own_tx.rows):
+            lo = own_tx.src + row_idx * own_tx.src_stride
+            reads.append(("tx_src", lo, lo + own_tx.row_bytes))
+
+    for sender in range(NODES):
+        tx = spec.tasks[sender]
+        if tx.rows == 0 or not tx.lands(node):
+            continue
+        for row_idx in range(tx.rows):
+            w_lo = tx.dst + row_idx * tx.dst_stride
+            writes.append(("rx_dst", w_lo, w_lo + tx.row_bytes))
+            if spec.operation != 0:
+                loc_lo = own_tx.local + (w_lo - own_tx.base)
+                reads.append(("reduce_local", loc_lo, loc_lo + tx.row_bytes))
+
+    add_op = spec.adds[node]
+    if add_op.byte_len > 0:
+        reads.append(("add_lhs", add_op.lhs, add_op.lhs + add_op.byte_len))
+        reads.append(("add_rhs", add_op.rhs, add_op.rhs + add_op.byte_len))
+        writes.append(("add_dst", add_op.dst, add_op.dst + add_op.byte_len))
+
+    return reads, writes
+
+
+def _merge_byte_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    if not intervals:
+        return []
+    ordered = sorted((lo, hi) for lo, hi in intervals if lo < hi)
+    if not ordered:
+        return []
+    merged = [ordered[0]]
+    for lo, hi in ordered[1:]:
+        prev_lo, prev_hi = merged[-1]
+        if lo <= prev_hi:
+            merged[-1] = (prev_lo, max(prev_hi, hi))
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def verify_cross_round_memory_lifecycle(
+    case_dir: Path,
+    *,
+    inject_uninitialized_read_fault: bool = False,
+    timeout_ms: int = 10000,
+) -> dict[str, object]:
+    """Prove cross-round memory initialization & zero torn-handoff hazards in Z3 QF_LIA.
+
+    - If ``case_dir / 'lifecycle.json'`` is present (Single-Token Decode workloads):
+      proves every byte read across all rounds and nodes is 100% covered by
+      ``initial_regions union completed_prior_writes``, and every declared
+      ``final_outputs`` byte is freshly produced by the pipeline.
+    - For general workloads without ``lifecycle.json``: proves zero torn/partial
+      producer-consumer handoffs (any read interval overlapping prior writes is
+      100% covered by completed prior writes).
+    """
+
+    z3 = _load_z3()
+    started = time.monotonic()
+    rounds = parse_workload_tsv(case_dir / "workload.tsv")
+    for spec in rounds:
+        _validate_round_memory(spec)
+
+    lifecycle_path = case_dir / "lifecycle.json"
+    explicit_mode = lifecycle_path.is_file()
+    manifest: dict[str, object] = (
+        json.loads(lifecycle_path.read_text(encoding="utf-8")) if explicit_mode else {}
+    )
+
+    initialized_by_node: list[list[tuple[int, int]]] = [[] for _ in range(NODES)]
+    written_by_node: list[list[tuple[int, int]]] = [[] for _ in range(NODES)]
+    if explicit_mode:
+        raw_init = manifest.get("initial_regions", {})
+        assert isinstance(raw_init, dict)
+        for node_key, entries in raw_init.items():
+            nid = int(node_key)
+            for item in entries:
+                lo = int(item["start"])
+                hi = lo + int(item["bytes"])
+                initialized_by_node[nid].append((lo, hi))
+            initialized_by_node[nid] = _merge_byte_intervals(initialized_by_node[nid])
+
+    checked_reads = 0
+    checked_final_outputs = 0
+    violations: list[dict[str, object]] = []
+    fault_injected = False
+
+    def _in_union(addr_sym: object, spans: list[tuple[int, int]]) -> object:
+        if not spans:
+            return z3.BoolVal(False)
+        return z3.Or(*[z3.And(addr_sym >= lo, addr_sym < hi) for lo, hi in spans])
+
+    for rnd_idx, spec in enumerate(rounds, 1):
+        round_writes: list[list[tuple[int, int]]] = [[] for _ in range(NODES)]
+        for node in range(NODES):
+            reads, writes = _round_node_read_write_intervals(spec, node)
+            round_writes[node] = [(lo, hi) for _, lo, hi in writes]
+
+            for kind, r_lo, r_hi in reads:
+                if (
+                    inject_uninitialized_read_fault
+                    and not fault_injected
+                    and rnd_idx >= 2
+                ):
+                    r_hi = r_hi + 4
+                    fault_injected = True
+
+                checked_reads += 1
+                addr = z3.Int(f"addr_r{rnd_idx}_n{node}_{checked_reads}")
+                s = z3.SolverFor("QF_LIA")
+                s.set("timeout", timeout_ms)
+                s.add(addr >= r_lo, addr < r_hi)
+
+                if explicit_mode:
+                    s.add(z3.Not(_in_union(addr, initialized_by_node[node])))
+                    res = s.check()
+                    if res != z3.unsat:
+                        witness = (
+                            s.model().eval(addr).as_long() if res == z3.sat else None
+                        )
+                        violations.append(
+                            {
+                                "kind": "uninitialized_read",
+                                "round": rnd_idx,
+                                "node": node,
+                                "access": kind,
+                                "range": [r_lo, r_hi],
+                                "status": "SAT" if res == z3.sat else "UNKNOWN",
+                                "witness_byte_addr": witness,
+                            }
+                        )
+                else:
+                    prior_w = written_by_node[node]
+                    overlaps_prior = any(
+                        r_lo < w_hi and w_lo < r_hi for w_lo, w_hi in prior_w
+                    )
+                    if overlaps_prior:
+                        s.add(z3.Not(_in_union(addr, prior_w)))
+                        res = s.check()
+                        if res != z3.unsat:
+                            witness = (
+                                s.model().eval(addr).as_long()
+                                if res == z3.sat
+                                else None
+                            )
+                            violations.append(
+                                {
+                                    "kind": "torn_cross_round_handoff",
+                                    "round": rnd_idx,
+                                    "node": node,
+                                    "access": kind,
+                                    "range": [r_lo, r_hi],
+                                    "status": "SAT" if res == z3.sat else "UNKNOWN",
+                                    "witness_byte_addr": witness,
+                                }
+                            )
+
+        for node in range(NODES):
+            if round_writes[node]:
+                written_by_node[node] = _merge_byte_intervals(
+                    [*written_by_node[node], *round_writes[node]]
+                )
+                initialized_by_node[node] = _merge_byte_intervals(
+                    [*initialized_by_node[node], *round_writes[node]]
+                )
+
+    if explicit_mode:
+        raw_out = manifest.get("final_outputs", {})
+        assert isinstance(raw_out, dict)
+        for node_key, entries in raw_out.items():
+            nid = int(node_key)
+            for item in entries:
+                o_lo = int(item["start"])
+                o_hi = o_lo + int(item["bytes"])
+                checked_final_outputs += 1
+                addr = z3.Int(f"final_out_n{nid}_{checked_final_outputs}")
+                s = z3.SolverFor("QF_LIA")
+                s.set("timeout", timeout_ms)
+                s.add(addr >= o_lo, addr < o_hi)
+                s.add(z3.Not(_in_union(addr, written_by_node[nid])))
+                res = s.check()
+                if res != z3.unsat:
+                    witness = s.model().eval(addr).as_long() if res == z3.sat else None
+                    violations.append(
+                        {
+                            "kind": "unproduced_final_output",
+                            "node": nid,
+                            "range": [o_lo, o_hi],
+                            "status": "SAT" if res == z3.sat else "UNKNOWN",
+                            "witness_byte_addr": witness,
+                        }
+                    )
+
+    return {
+        "case": case_dir.name,
+        "mode": (
+            "explicit_full_lifecycle" if explicit_mode else "producer_consumer_handoff"
+        ),
+        "rounds": len(rounds),
+        "checked_read_intervals": checked_reads,
+        "checked_final_outputs": checked_final_outputs,
+        "passed": len(violations) == 0,
+        "violations": violations,
+        "elapsed_ms": round((time.monotonic() - started) * 1000.0, 3),
+    }
+
+
+def _prove_step_graph_no_x_leak(
+    z3: ModuleType,
+    module_label: str,
+    graph: object,
+    *,
+    mask_guarded_table: tuple[str, str] | None = None,
+    inject_x_leak: bool = False,
+    timeout_ms: int = 15000,
+) -> dict[str, object]:
+    """Inductively prove 4-state X/Z-freedom (no_x_leak) on a GfirStepGraph."""
+
+    step = graph.build_z3_step(four_state=True)  # type: ignore[attr-defined]
+    assumptions: list[object] = list(step.well_formed)
+
+    def _is_known_vec(fs: object) -> object:
+        ones = z3.BitVecVal((1 << fs.width) - 1, fs.width)  # type: ignore[attr-defined]
+        zeros = z3.BitVecVal(0, fs.width)  # type: ignore[attr-defined]
+        return z3.And(fs.known == ones, fs.z == zeros)  # type: ignore[attr-defined]
+
+    # Precondition: host drives known (2-state) external inputs (and modular FIFO cuts).
+    for fs_in in step.inputs.values():
+        assumptions.append(_is_known_vec(fs_in))
+    for nid, meta in graph.nodes.items():  # type: ignore[attr-defined]
+        if str(meta.get("op")) == "fifo_cut" and nid in step.terms:
+            assumptions.append(_is_known_vec(step.terms[nid]))
+
+    # Inductive state invariant: all reset scalar registers are known.
+    for st_name, fs_st in step.states.items():
+        init_bits = str(graph.init.get(st_name, ""))  # type: ignore[attr-defined]
+        assert (
+            "x" not in init_bits and "z" not in init_bits
+        ), f"{module_label}: scalar state {st_name} has unknown reset pattern"
+        assumptions.append(_is_known_vec(fs_st))
+
+    # Table invariant: either fully reset-known, or R4 bitmap-guarded (mask[i]==1 => slot[i] known).
+    skolem_indices: dict[str, object] = {}
+    for tbl_name, fs_tbl in step.tables.items():
+        idx_w = fs_tbl.index_width
+        elem_w = fs_tbl.element_width
+        elem_ones = z3.BitVecVal((1 << elem_w) - 1, elem_w)
+        elem_zeros = z3.BitVecVal(0, elem_w)
+        q_idx = z3.BitVec(f"q_idx_{module_label}_{tbl_name}", idx_w)
+        if fs_tbl.size < (1 << idx_w):
+            assumptions.append(z3.ULT(q_idx, z3.BitVecVal(fs_tbl.size, idx_w)))
+        skolem_indices[tbl_name] = q_idx
+
+        if mask_guarded_table is not None and mask_guarded_table[0] == tbl_name:
+            mask_state_name = mask_guarded_table[1]
+            mask_fs = step.states[mask_state_name]
+            # Quantify across all concrete slots (e.g. 64 in Receive.next_segment) so arbitrary
+            # dynamic packet.source reads are covered while unvisited slots remain arbitrary 4-state X/Z.
+            for slot_i in range(fs_tbl.size):
+                slot_bv = z3.BitVecVal(slot_i, idx_w)
+                bit_set = z3.Extract(slot_i, slot_i, mask_fs.value) == z3.BitVecVal(
+                    1, 1
+                )
+                elem_i = fs_tbl.read_known_inbounds(z3, slot_bv)
+                assumptions.append(
+                    z3.Implies(
+                        bit_set,
+                        z3.And(elem_i.known == elem_ones, elem_i.z == elem_zeros),
+                    )
+                )
+        else:
+            # Universal array constant assumption: every slot is known (K(Idx, ones), K(Idx, 0)).
+            idx_sort = z3.BitVecSort(idx_w)
+            assumptions.append(fs_tbl.known == z3.K(idx_sort, elem_ones))
+            assumptions.append(fs_tbl.z == z3.K(idx_sort, elem_zeros))
+
+    # Non-vacuity check on preconditions + state invariant.
+    vac = z3.Solver()
+    vac.set("timeout", timeout_ms)
+    for a in assumptions:
+        vac.add(a)
+    non_vacuous = vac.check() == z3.sat
+
+    bad_disjuncts: list[object] = []
+    for out_fs in step.outputs.values():
+        bad_disjuncts.append(z3.Not(_is_known_vec(out_fs)))
+    for nxt_fs in step.next_states.values():
+        bad_disjuncts.append(z3.Not(_is_known_vec(nxt_fs)))
+    for tbl_name, nxt_tbl in step.next_tables.items():
+        idx_w = nxt_tbl.index_width
+        elem_w = nxt_tbl.element_width
+        elem_ones = z3.BitVecVal((1 << elem_w) - 1, elem_w)
+        elem_zeros = z3.BitVecVal(0, elem_w)
+        q_idx = skolem_indices[tbl_name]
+        nxt_elem = nxt_tbl.read_known_inbounds(z3, q_idx)
+        if mask_guarded_table is not None and mask_guarded_table[0] == tbl_name:
+            nxt_mask_fs = step.next_states[mask_guarded_table[1]]
+            for slot_i in range(nxt_tbl.size):
+                slot_bv = z3.BitVecVal(slot_i, idx_w)
+                nxt_bit_set = z3.Extract(
+                    slot_i, slot_i, nxt_mask_fs.value
+                ) == z3.BitVecVal(1, 1)
+                nxt_slot = nxt_tbl.read_known_inbounds(z3, slot_bv)
+                bad_disjuncts.append(
+                    z3.And(
+                        nxt_bit_set,
+                        z3.Or(nxt_slot.known != elem_ones, nxt_slot.z != elem_zeros),
+                    )
+                )
+        else:
+            bad_disjuncts.append(
+                z3.Or(nxt_elem.known != elem_ones, nxt_elem.z != elem_zeros)
+            )
+
+    if inject_x_leak:
+        # Synthetic mutation: an unguarded 1-bit unknown wire reaches an output.
+        x_known = z3.BitVecVal(0, 1)
+        bad_disjuncts.append(x_known != z3.BitVecVal(1, 1))
+
+    s = z3.Solver()
+    s.set("timeout", timeout_ms)
+    for a in assumptions:
+        s.add(a)
+    s.add(z3.Or(*bad_disjuncts) if bad_disjuncts else z3.BoolVal(False))
+    res = s.check()
+    status = "UNSAT" if res == z3.unsat else ("SAT" if res == z3.sat else "UNKNOWN")
+    return {
+        "module": module_label,
+        "inputs": len(step.inputs),
+        "scalar_states": len(step.states),
+        "tables": len(step.tables),
+        "outputs": len(step.outputs),
+        "non_vacuous": non_vacuous,
+        "status": status,
+        "passed": status == "UNSAT" and non_vacuous,
+    }
+
+
+def verify_gfir_x_free_and_single_edge_admission(
+    wse_root: Path,
+    *,
+    structured_mlir: Path | None = None,
+    native_gfir_graphs: dict[str, Path] | None = None,
+    inject_x_leak_fault: bool = False,
+    timeout_ms: int = 15000,
+) -> dict[str, object]:
+    """Prove 4-state no_x_leak + single positive-edge clock domain admission for WSE-Lite.
+
+    Authorizes compiling WSE-Lite under ``PYC_GFSIM_TWO_STATE=1`` and
+    ``PYC_GFSIM_SINGLE_EDGE=1`` + ``PYC_PARALLEL_DEPTH=1`` (40-Tile batching).
+    """
+
+    z3 = _load_z3()
+    started = time.monotonic()
+    repo_python = wse_root.resolve().parents[2] / "python"
+    if str(repo_python) not in sys.path:
+        sys.path.insert(0, str(repo_python))
+    from pycircuit.formal.graph_loader import (
+        extract_module_step_graph,
+        load_gfir_step_graph,
+    )
+
+    model_dir = wse_root / "model"
+    leaf_specs = [
+        ("align.py", "AlignDomain", None),
+        ("calendar.py", "CalReg", None),
+        ("memory.py", "MemoryPort", None),
+        ("reduce.py", "ReduceUnit", None),
+        ("tx.py", "Transmit", None),
+        ("rx.py", "Receive", None),
+        ("rx.py", "Receive", ("next_segment", "seen")),  # R4 unreset table proof!
+        ("router.py", "Router", None),
+        ("mesh.py", "ResolveReservations", None),
+    ]
+
+    module_proofs: list[dict[str, object]] = []
+    for idx, (fname, mod_name, r4_guard) in enumerate(leaf_specs):
+        label = f"{mod_name}_R4_unreset" if r4_guard else mod_name
+        graph = extract_module_step_graph(
+            model_dir / fname,
+            module_name=mod_name,
+            source_root=model_dir,
+            four_state=True,
+        )
+        proof = _prove_step_graph_no_x_leak(
+            z3,
+            label,
+            graph,
+            mask_guarded_table=r4_guard,
+            inject_x_leak=(inject_x_leak_fault and idx == 0),
+            timeout_ms=timeout_ms,
+        )
+        proof["frontend"] = "ast_4state_step_graph"
+        module_proofs.append(proof)
+
+    if native_gfir_graphs:
+        for label, gpath in sorted(native_gfir_graphs.items()):
+            ngraph = load_gfir_step_graph(gpath, four_state=True, modular=True)
+            nproof = _prove_step_graph_no_x_leak(
+                z3,
+                f"native_gfir_{label}",
+                ngraph,
+                timeout_ms=timeout_ms,
+            )
+            nproof["frontend"] = "cpp_pycircuit_gfir_smt_4state"
+            module_proofs.append(nproof)
+
+    ir_audit: dict[str, object] | None = None
+    ir_ok = True
+    if structured_mlir is not None and structured_mlir.is_file():
+        mlir_text = structured_mlir.read_text(encoding="utf-8")
+        has_system = "ac.system" in mlir_text or 'kind = "system"' in mlir_text
+        has_negedge = "negedge" in mlir_text
+        # Check for any 4-state literal containing 'x' or 'z' in compiled Mesh GFIR.
+        import re
+
+        const4_patterns = re.findall(r'bits_constant4\s+"([01xzXZ_]+)"', mlir_text)
+        xz_literals = [
+            p for p in const4_patterns if "x" in p.lower() or "z" in p.lower()
+        ]
+        tile_instances = len(re.findall(r"@tile\.Tile\b", mlir_text))
+        queue_instances = len(re.findall(r"gfir\.instance\b", mlir_text))
+        ir_ok = not has_system and not has_negedge and len(xz_literals) == 0
+        ir_audit = {
+            "mlir_path": str(structured_mlir),
+            "is_module_root_not_system": not has_system,
+            "single_posedge_clock_domain": not has_negedge,
+            "xz_four_state_literals_in_ir": len(xz_literals),
+            "tile_callee_references": tile_instances,
+            "total_gfir_instances": queue_instances,
+            "passed": ir_ok,
+        }
+
+    all_modules_ok = all(bool(item["passed"]) for item in module_proofs)
+    admission_granted = all_modules_ok and ir_ok
+    return {
+        "admission_granted": admission_granted,
+        "unlocks_profiles": (
+            [
+                "PYC_GFSIM_TWO_STATE=1",
+                "PYC_GFSIM_SINGLE_EDGE=1",
+                "PYC_PARALLEL_DEPTH=1 (40-Tile decoupled batch)",
+            ]
+            if admission_granted
+            else []
+        ),
+        "module_proof_count": len(module_proofs),
+        "module_proofs": module_proofs,
+        "compiled_mesh_gfir_audit": ir_audit,
+        "elapsed_ms": round((time.monotonic() - started) * 1000.0, 3),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--case", type=Path, help="Verify one workload directory")
@@ -857,22 +1321,62 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Run Z3 QF_UFBV Router and 5x8 mesh deadlock-freedom proofs",
     )
+    parser.add_argument(
+        "--prove-lifecycle",
+        action="store_true",
+        help="Run Z3 QF_LIA cross-round memory lifecycle & anti-clobber proofs",
+    )
+    parser.add_argument(
+        "--prove-sim-admission",
+        action="store_true",
+        help="Run 4-state Z3 no_x_leak + single-edge simulation acceleration admission proofs",
+    )
+    parser.add_argument(
+        "--structured-mlir",
+        type=Path,
+        default=None,
+        help="Optional linked mesh.Mesh design.gfir.mlir for IR clock-domain/X-literal audit",
+    )
     args = parser.parse_args(argv)
     wse_root = Path(__file__).resolve().parents[1]
 
     summary: dict[str, object] = {}
+    rc = 0
     if args.case is not None:
-        summary["case"] = verify_workload_case(args.case.resolve())
-    if args.all_workloads or (args.case is None and not args.prove_router):
+        resolved_case = args.case.resolve()
+        summary["case"] = verify_workload_case(resolved_case)
+        if args.prove_lifecycle:
+            lc = verify_cross_round_memory_lifecycle(resolved_case)
+            summary["lifecycle_proof"] = lc
+            if not lc["passed"]:
+                rc = 1
+    if args.all_workloads or (
+        args.case is None
+        and not args.prove_router
+        and not args.prove_sim_admission
+        and not args.prove_lifecycle
+    ):
         summary["workloads"] = verify_all_official_workloads(wse_root)
+    if args.prove_lifecycle and args.case is None:
+        cases = sorted(p for p in (wse_root / "workloads").iterdir() if p.is_dir())
+        lc_rows = [verify_cross_round_memory_lifecycle(c) for c in cases]
+        summary["workload_lifecycle_proofs"] = lc_rows
+        if not all(bool(r["passed"]) for r in lc_rows):
+            rc = 1
     if args.prove_router:
         router_proof = verify_router_and_mesh_ufbv()
         summary["router_proof"] = router_proof
         if not router_proof["passed"]:
-            sys.stdout.write(json.dumps(summary, indent=2) + "\n")
-            return 1
+            rc = 1
+    if args.prove_sim_admission:
+        adm = verify_gfir_x_free_and_single_edge_admission(
+            wse_root, structured_mlir=args.structured_mlir
+        )
+        summary["sim_admission_proof"] = adm
+        if not adm["admission_granted"]:
+            rc = 1
     sys.stdout.write(json.dumps(summary, indent=2) + "\n")
-    return 0
+    return rc
 
 
 if __name__ == "__main__":
