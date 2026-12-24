@@ -2604,17 +2604,35 @@ FailureOr<ModuleDecl> Importer::signature(const AstNode &node) {
       } else {
         SmallVector<NamedAttribute> cFields;
         llvm::StringSet<> cSeen;
+        static const llvm::StringSet<> kAllowedContractKeys = {
+            "assumes",        "ensures",      "invariants",
+            "ndf_implements", "ndf_options",  "ndf_verifies",
+            "rewrite_policy", "notes"};
         for (size_t j = 0; j < dictNode.array("keys").size(); ++j) {
           auto key = dyn_cast_or_null<StringAttr>(dictNode.item("keys", j).get("value"));
           if (!key || !cSeen.insert(key.getValue()).second)
             return error() << "contract fields require unique literal string keys";
+          if (!kAllowedContractKeys.contains(key.getValue()))
+            return error() << "unsupported contract key '" << key.getValue() << "'";
           auto valNode = dictNode.item("values", j);
           if (valNode.kind() == "Constant") {
             auto lit = valNode.get("value");
             if (!isa_and_nonnull<StringAttr, BoolAttr, DictionaryAttr>(lit))
               return error() << "contract scalar value must be a literal string, bool or int";
+            if (key.getValue() == "rewrite_policy") {
+              auto policy = dyn_cast<StringAttr>(lit);
+              if (!policy ||
+                  (policy.getValue() != "forbid" &&
+                   policy.getValue() != "lockstep" &&
+                   policy.getValue() != "elastic"))
+                return error()
+                       << "invalid rewrite_policy (expected 'forbid', 'lockstep', or 'elastic')";
+            }
             cFields.push_back(b.getNamedAttr(key.getValue(), lit));
           } else if (valNode.kind() == "List" || valNode.kind() == "Tuple") {
+            if (key.getValue() == "rewrite_policy" || key.getValue() == "notes")
+              return error() << "contract key '" << key.getValue()
+                             << "' requires a scalar string value";
             SmallVector<Attribute> seqItems;
             for (size_t m = 0; m < valNode.array("elts").size(); ++m) {
               auto itemAttr = dyn_cast_or_null<StringAttr>(

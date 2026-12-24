@@ -1028,17 +1028,18 @@ public:
           "SMT does not handle resources, Methods or sampling");
 
     for (auto [fifoIdx, fifo] : llvm::enumerate(plan.fifos)) {
-      if (!simple(fifo.instance.getSymName()) ||
+      gf::InstanceOp fifoInst = fifo.instance;
+      if (!simple(fifoInst.getSymName()) ||
           !isa<ac::BitsType>(fifo.element))
-        return fifo.instance.emitOpError(
+        return fifoInst.emitOpError(
             "modular SMT FIFO requires simple name and scalar Bits payload");
-      auto elemW = hardware.getPackedWidth(fifo.element, {}, fifo.instance);
+      auto elemW = hardware.getPackedWidth(fifo.element, {}, fifoInst);
       if (failed(elemW))
         return failure();
       if (graph) {
         graph->fifos.emplace_back(json::Object{
             {"index", fifoIdx},
-            {"name", fifo.instance.getSymName().str()},
+            {"name", fifoInst.getSymName().str()},
             {"depth", fifo.depth},
             {"latency", fifo.latency},
             {"element_width", *elemW},
@@ -1068,6 +1069,28 @@ public:
         graph->node(terms[input], "input", *width);
     }
 
+    auto extractPattern4 =
+        [&](Value val, Operation *site) -> std::optional<std::string> {
+      if (auto c4 = val.getDefiningOp<ac::BitsConstant4Op>())
+        return c4.getPattern().str();
+      if (auto c2 = val.getDefiningOp<ac::BitsConstantOp>()) {
+        auto w = hardware.getPackedWidth(val.getType(), {}, site);
+        auto num = ac::directBitsConstantInteger(c2.getValue());
+        if (failed(w) || !num || *w == 0)
+          return std::nullopt;
+        llvm::APSInt bits(num.getCanonicalValue());
+        if (bits.isNegative())
+          return std::nullopt;
+        llvm::APInt ext = bits.zextOrTrunc(*w);
+        llvm::SmallString<64> raw;
+        ext.toStringUnsigned(raw, /*Radix=*/2);
+        std::string padded(*w > raw.size() ? *w - raw.size() : 0, '0');
+        padded += raw.str();
+        return padded;
+      }
+      return std::nullopt;
+    };
+
     for (auto var : plan.variables) {
       if (!simple(var.getSymName()) || var.getResetValue() ||
           var->hasAttr("ac.payload_constraint"))
@@ -1081,13 +1104,14 @@ public:
           return var.emitOpError(
               "SMT Table requires rank-1 scalar Bits elements");
         auto splat = var.getInitial().getDefiningOp<ac::TableSplatOp>();
-        auto literal = splat
-                           ? splat.getInput().getDefiningOp<ac::BitsConstant4Op>()
-                           : ac::BitsConstant4Op();
-        if (!literal || (!fourState && literal.getPattern().find_first_not_of(
-                                           "01") != StringRef::npos))
+        auto patternOpt =
+            splat ? extractPattern4(splat.getInput(), var) : std::nullopt;
+        if (!patternOpt ||
+            (!fourState &&
+             StringRef(*patternOpt).find_first_not_of("01") != StringRef::npos))
           return var.emitOpError(
-              "SMT Table requires a constant4 table.splat initializer");
+              "SMT Table requires a constant table.splat initializer");
+        StringRef pattern(*patternOpt);
         auto tableSize = hardware.getTableSize(tableType, {}, var);
         auto elemW =
             hardware.getPackedWidth(tableType.getElementType(), {}, var);
@@ -1105,10 +1129,10 @@ public:
           declareTable(prefix.str() + name, meta);
         if (!fourState) {
           body << "(assert (= init_" << name << " ((as const (Array (_ BitVec "
-               << idxW << ") (_ BitVec " << *elemW << "))) #b"
-               << literal.getPattern() << ")))\n";
+               << idxW << ") (_ BitVec " << *elemW << "))) #b" << pattern
+               << ")))\n";
         } else {
-          auto planes = decodePattern4(literal.getPattern());
+          auto planes = decodePattern4(pattern);
           std::string arrSort = "(Array (_ BitVec " + std::to_string(idxW) +
                                 ") (_ BitVec " + std::to_string(*elemW) + "))";
           body << "(assert (= init_" << name << "_v ((as const " << arrSort
@@ -1119,14 +1143,15 @@ public:
                << ") #b" << planes.z << ")))\n";
         }
         recordLeafDigest(committed.back(), "table_state", *elemW,
-                         std::to_string(*tableSize) + ":" +
-                             literal.getPattern().str());
+                         std::to_string(*tableSize) + ":" + pattern.str());
         if (graph) {
+          auto rk = var->getAttrOfType<StringAttr>("reset_kind");
           graph->tables[name] = json::Object{
               {"size", *tableSize},
               {"index_width", idxW},
               {"element_width", *elemW},
-              {"init_bits", literal.getPattern().str()},
+              {"init_bits", pattern.str()},
+              {"reset_kind", rk ? rk.getValue().str() : std::string("sync")},
           };
           json::Object attrs;
           attrs["size"] = *tableSize;
@@ -1137,12 +1162,14 @@ public:
         continue;
       }
 
-      auto literal = var.getInitial().getDefiningOp<ac::BitsConstant4Op>();
-      if (!literal || (!fourState && literal.getPattern().find_first_not_of(
-                                         "01") != StringRef::npos))
+      auto patternOpt = extractPattern4(var.getInitial(), var);
+      if (!patternOpt ||
+          (!fourState &&
+           StringRef(*patternOpt).find_first_not_of("01") != StringRef::npos))
         return var.emitOpError(
-            "SMT requires a simple scalar variable with a constant4 initializer");
-      uint64_t width = literal.getPattern().size();
+            "SMT requires a simple scalar variable with a constant initializer");
+      StringRef pattern(*patternOpt);
+      uint64_t width = pattern.size();
       stateNames.push_back(name);
       stateIsTable.push_back(false);
       committed.push_back("q_" + name);
@@ -1150,20 +1177,18 @@ public:
       declareScalar("n_" + name, width, /*constrainFourState=*/false);
       declareScalar("init_" + name, width, /*constrainFourState=*/false);
       if (!fourState) {
-        body << "(assert (= init_" << name << " #b" << literal.getPattern()
-             << "))\n";
+        body << "(assert (= init_" << name << " #b" << pattern << "))\n";
         staticallyKnownTerms.insert("q_" + name);
       } else {
-        auto planes = decodePattern4(literal.getPattern());
+        auto planes = decodePattern4(pattern);
         body << "(assert (= init_" << name << "_v #b" << planes.v << "))\n";
         body << "(assert (= init_" << name << "_k #b" << planes.k << "))\n";
         body << "(assert (= init_" << name << "_z #b" << planes.z << "))\n";
       }
-      recordLeafDigest(committed.back(), "state", width,
-                       literal.getPattern().str());
+      recordLeafDigest(committed.back(), "state", width, pattern.str());
       if (graph) {
         graph->node(committed.back(), "state", width);
-        graph->init[name] = literal.getPattern().str();
+        graph->init[name] = pattern.str();
       }
     }
 
@@ -1186,6 +1211,7 @@ public:
       }
       if (modular && wire.fifoQuery) {
         const auto &fifo = plan.fifos[wire.fifoQuery->first];
+        gf::InstanceOp fifoInst = fifo.instance;
         StringRef qKind =
             wire.fifoQuery->second == gf::StructuredFifoQuery::Ready
                 ? "ready"
@@ -1193,7 +1219,7 @@ public:
                        ? "valid"
                        : "data");
         std::string cutTerm =
-            ("i_fifo_" + fifo.instance.getSymName() + "_" + qKind).str();
+            ("i_fifo_" + fifoInst.getSymName() + "_" + qKind).str();
         if (!termDigests.contains(cutTerm)) {
           declareScalar(cutTerm, wire.width, /*constrainFourState=*/true);
           recordLeafDigest(cutTerm, "fifo_cut", wire.width);

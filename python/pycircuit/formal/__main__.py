@@ -401,7 +401,36 @@ def main(argv: list[str] | None = None) -> int:
     )
     demo_p.add_argument("--output", help="Optional path to write demo JSON summary")
 
+    sv_p = sub.add_parser(
+        "verify-sv",
+        help="Run the independent post-emission SystemVerilog formal & 4-state verification gate",
+    )
+    sv_p.add_argument("--repo-root", help="Optional pyCircuit repository checkout root")
+    sv_p.add_argument(
+        "--cycles",
+        type=int,
+        default=600,
+        help="Number of 4-state Icarus Verilog lockstep cycles per design (default: 600)",
+    )
+    sv_p.add_argument("--output", help="Optional path to write SV gate JSON receipt")
+
     args = parser.parse_args(argv)
+    if args.cmd == "verify-sv":
+        from .sv_gate import run_full_sv_verification_suite
+
+        repo_root = (
+            Path(args.repo_root).resolve(strict=True) if args.repo_root else None
+        )
+        sv_report = run_full_sv_verification_suite(
+            repo_root=repo_root, sim_cycles=args.cycles
+        )
+        rendered = json.dumps(sv_report, indent=2) + "\n"
+        if args.output:
+            out_p = Path(args.output)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(rendered, encoding="utf-8")
+        sys.stdout.write(rendered)
+        return 0 if sv_report["overall_pass"] else 1
     if args.cmd == "rewrite-audit":
         graph = extract_module_step_graph(
             args.source,

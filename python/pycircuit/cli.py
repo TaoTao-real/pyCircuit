@@ -86,6 +86,8 @@ def _cmd_link(args: argparse.Namespace) -> int:
             target=args.target,
             from_gfir=args.from_gfir,
             verify_only=args.verify_only,
+            stateful_rewrites=args.stateful_rewrites,
+            optimization_goal=args.optimization_goal,
         )
     except (
         _DriverError,
@@ -305,6 +307,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     link_program.add_argument("--from-gfir", help="Reload a GFIR directory")
     link_program.add_argument("--verify-only", action="store_true")
+    link_program.add_argument(
+        "--stateful-rewrites",
+        action="store_true",
+        help="Run formally verified stateful GFIR rewrites (R2/R4) before lowering",
+    )
+    link_program.add_argument(
+        "--optimization-goal",
+        choices=("balanced", "fmax"),
+        default="balanced",
+        help="Cost-model goal for stateful GFIR rewrites (default: balanced)",
+    )
     link_program.set_defaults(fn=_cmd_link)
 
     emit = sub.add_parser("emit", help="Emit C++ or Verilog from a saved final design.")

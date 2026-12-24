@@ -358,6 +358,17 @@ bool recoverStructuredRowWrite(mlir::ModuleOp package, const StructuredProgram &
 bool compactStructuredHistoryState(mlir::ModuleOp package,
                                   const StructuredProgram &program);
 
+struct StatefulRewriteOptions {
+  llvm::StringRef optimizationGoal = "balanced";
+};
+
+/// Apply guarded stateful GFIR rewrites (R2 ShiftToRingFifo, R4 MaskIsolatedTable)
+/// respecting module formal_contract rewrite_policy and ASAP7 7nm cost cutoffs.
+/// On change the old analysis no longer applies. Reverify before emission.
+bool applyVerifiedStatefulRewrites(mlir::ModuleOp package,
+                                   const StructuredProgram &program,
+                                   StatefulRewriteOptions options = {});
+
 /// Export demanded committed fields through private structured calls.
 bool projectStructuredFields(mlir::ModuleOp package,
                              const StructuredProgram &program,

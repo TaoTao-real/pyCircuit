@@ -476,8 +476,13 @@ LogicalResult Analyzer::verifyDefinition(ModuleOp module, bool clocked) {
   auto body = &module.getBody().front();
   if (failed(verifyAttributes(module, {"sym_name", "function_type", "source_owner",
                                        "input_names", "output_names", "domains",
-                                       "ac.port_domains", "reset_kind"})))
+                                       "ac.port_domains", "reset_kind",
+                                       "formal_contract"})))
     return failure();
+  if (Attribute raw = module->getAttr("formal_contract")) {
+    if (!isa<DictionaryAttr>(raw))
+      return module.emitOpError("formal_contract must be a dictionary");
+  }
   if (Attribute raw = module->getAttr("reset_kind")) {
     auto kind = dyn_cast<StringAttr>(raw);
     if (!clocked || !result.namedClockDomains || !kind ||
@@ -2539,6 +2544,45 @@ public:
   }
 };
 
+class StatefulRewritesPass
+    : public PassWrapper<StatefulRewritesPass, OperationPass<mlir::ModuleOp>> {
+public:
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(StatefulRewritesPass)
+  StatefulRewritesPass() = default;
+  StatefulRewritesPass(const StatefulRewritesPass &other) : PassWrapper(other) {
+    goal = other.goal.getValue();
+  }
+  StringRef getArgument() const final { return "gfir-stateful-rewrites"; }
+  StringRef getDescription() const final {
+    return "Apply guarded stateful GFIR rewrites (R2 ShiftToRingFifo, R4 MaskIsolatedTable)";
+  }
+  Option<std::string> goal{
+      *this, "goal",
+      llvm::cl::desc("Optimization goal for 7nm cost-model gating (balanced|fmax)"),
+      llvm::cl::init("balanced")};
+  void runOnOperation() final {
+    if (goal != "balanced" && goal != "fmax") {
+      getOperation().emitOpError(
+          "gfir-stateful-rewrites goal must be 'balanced' or 'fmax'");
+      signalPassFailure();
+      return;
+    }
+    auto package = getOperation();
+    auto program = analyzeStructured(package);
+    if (failed(program)) {
+      signalPassFailure();
+      return;
+    }
+    if (!applyVerifiedStatefulRewrites(package, *program,
+                                       StatefulRewriteOptions{goal})) {
+      markAllAnalysesPreserved();
+      return;
+    }
+    if (failed(mlir::verify(package)) || failed(analyzeStructured(package)))
+      signalPassFailure();
+  }
+};
+
 } // namespace
 
 FailureOr<StructuredProgram> analyzeStructured(mlir::ModuleOp package) {
@@ -2550,6 +2594,7 @@ void registerStructuredGFIRPasses() {
   PassRegistration<RecoverStructuredRowWritePass>();
   PassRegistration<CompactStructuredHistoryStatePass>();
   PassRegistration<ProjectStructuredFieldsPass>();
+  PassRegistration<StatefulRewritesPass>();
 }
 
 } // namespace acir::gfir

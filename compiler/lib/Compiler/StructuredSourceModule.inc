@@ -114,6 +114,9 @@ LogicalResult Importer::emitStructuredModule(ModuleDecl &decl) {
   if (decl.systemSamples)
     moduleAttrs.push_back(
         b.getNamedAttr("system_samples", decl.systemSamples));
+  if (decl.formalContract)
+    moduleAttrs.push_back(
+        b.getNamedAttr("formal_contract", decl.formalContract));
   Operation *module = createOp(
       b, decl.node.location(b.getContext(), source.path), "ac.source.module", {}, {},
       moduleAttrs, 1);

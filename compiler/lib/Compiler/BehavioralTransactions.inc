@@ -1053,8 +1053,14 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
     // may use a distinct value, following the HWIR storage contract.
     out << "  template <bool Sampled = false> void pyc_reset_state() noexcept {\n";
     for (unsigned index = 0; index < clocked.variables.size(); ++index) {
-      out << "    " << stateName(index) << ".reset(";
       auto variable = clocked.variables[index];
+      auto rk = variable->getAttrOfType<StringAttr>("reset_kind");
+      if (rk && rk.getValue() == "none") {
+        out << "    if constexpr (!Sampled) " << stateName(index) << ".reset("
+            << initialName(index) << "());\n";
+        continue;
+      }
+      out << "    " << stateName(index) << ".reset(";
       if (variable.getResetValue())
         out << "Sampled ? " << resetValueName(index) << "() : ";
       out << initialName(index) << "());\n";

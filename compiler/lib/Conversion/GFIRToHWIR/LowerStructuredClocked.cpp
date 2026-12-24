@@ -27,7 +27,9 @@ public:
         hardware(source->getParentOfType<mlir::ModuleOp>()),
         explicitStorage(program.namedClockDomains ||
                         llvm::any_of(plan.variables, [](gfir::VarOp var) {
-                          return bool(var.getResetValue());
+                          return bool(var.getResetValue()) ||
+                                 var->hasAttr("reset_kind") ||
+                                 var->hasAttr("init_kind");
                         })) {}
   LogicalResult run();
 
@@ -1039,12 +1041,25 @@ LogicalResult ClockedMaterializer::allocate() {
             TypeAttr::get(table ? table.getElementType() : type)}))};
     if (table)
       attrs.push_back(builder.getNamedAttr("shape", table.getShape()));
-    if (explicitStorage)
-      attrs.append({
-          builder.getNamedAttr("edge", builder.getStringAttr("posedge")),
-          builder.getNamedAttr("reset_kind", builder.getStringAttr(resetKind())),
-          builder.getNamedAttr("reset_polarity", builder.getStringAttr("high")),
-          builder.getNamedAttr("init_kind", builder.getStringAttr("explicit"))});
+    if (explicitStorage) {
+      auto varResetKind = var->getAttrOfType<StringAttr>("reset_kind");
+      if (varResetKind && varResetKind.getValue() == "none") {
+        attrs.append({
+            builder.getNamedAttr("edge", builder.getStringAttr("posedge")),
+            builder.getNamedAttr("reset_kind", builder.getStringAttr("none")),
+            builder.getNamedAttr("init_kind",
+                                 builder.getStringAttr("unspecified"))});
+      } else {
+        attrs.append({
+            builder.getNamedAttr("edge", builder.getStringAttr("posedge")),
+            builder.getNamedAttr("reset_kind",
+                                 builder.getStringAttr(resetKind())),
+            builder.getNamedAttr("reset_polarity",
+                                 builder.getStringAttr("high")),
+            builder.getNamedAttr("init_kind",
+                                 builder.getStringAttr("explicit"))});
+      }
+    }
     states.push_back(make(table ? ac::CollectionOp::getOperationName()
                                  : ac::InstanceOp::getOperationName(), {}, {type}, attrs));
     candidates.push_back(states.back()->getResult(0));

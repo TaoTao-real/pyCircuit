@@ -9,6 +9,7 @@ imports, and selects no second semantic chain.
 from __future__ import annotations
 
 import functools
+import hashlib
 import json
 import re
 import shutil
@@ -207,6 +208,40 @@ def _validate_structured_program(path: Path, owner: Mapping[str, object]) -> Non
         raise _PublicationError("GFIR program owner does not match")
 
 
+def _apply_native_stateful_rewrites(
+    package: Path,
+    scratch: Path,
+    *,
+    optimization_goal: str,
+) -> None:
+    rewritten = scratch / "rewritten.gfir.mlir"
+    _native_verify._run(
+        [
+            str(_native_helper("optimizer")),
+            str(package / "design.gfir.mlir"),
+            f"--gfir-stateful-rewrites=goal={optimization_goal}",
+            "--gfir-verify",
+            "-o",
+            str(rewritten),
+        ],
+        "GFIR stateful rewrites",
+    )
+    rewritten_bytes = rewritten.read_bytes()
+    (package / "design.gfir.mlir").write_bytes(rewritten_bytes)
+    manifest_path = package / "gfir.json"
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8"),
+        object_pairs_hook=_reject_duplicate_keys,
+    )
+    if type(manifest) is not dict or type(manifest.get("design")) is not dict:
+        raise _DriverError("GFIR.json has an invalid design record")
+    manifest["design"]["sha256"] = hashlib.sha256(rewritten_bytes).hexdigest()
+    manifest_path.write_text(
+        json.dumps(manifest, separators=(",", ":")) + "\n",
+        encoding="utf-8",
+    )
+
+
 def _publish_structured_final(
     package: Path,
     scratch: Path,
@@ -249,6 +284,8 @@ def _link_from_gfir(
     *,
     output: str | Path | None,
     replace: bool,
+    stateful_rewrites: bool = False,
+    optimization_goal: str = "balanced",
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
     fs = filesystem or _PublicationFileSystem()
@@ -325,6 +362,13 @@ def _link_from_gfir(
                 raise _PublicationError("GFIR owner changed while capturing")
             if destination is None:
                 return _PublicationResult(committed=False)
+            if stateful_rewrites:
+                _apply_native_stateful_rewrites(
+                    snapshot,
+                    scratch,
+                    optimization_goal=optimization_goal,
+                )
+                actual = _native_verify.verify_structured_program_owner(snapshot)
             return _publish_structured_final(
                 snapshot, scratch, destination, actual, replace=replace, locks=locks
             )
@@ -340,6 +384,8 @@ def _link_structured(
     execution: str | None,
     parameters: str | Path | None,
     replace: bool,
+    stateful_rewrites: bool = False,
+    optimization_goal: str = "balanced",
     filesystem: _PublicationFileSystem | None,
 ) -> _PublicationResult:
     """Publish one closed ACIR unit set as a GFIR directory or final HWIR file."""
@@ -421,6 +467,12 @@ def _link_structured(
                 detail = _native_verify._native_failure_detail(completed)
                 raise _DriverError(f"native GFIR link rejected the unit set: {detail}")
             _check_structured_program_files(program, fs)
+            if stateful_rewrites:
+                _apply_native_stateful_rewrites(
+                    program,
+                    scratch,
+                    optimization_goal=optimization_goal,
+                )
             owner = _native_verify.verify_structured_program_owner(program)
             if target == "final":
                 return _publish_structured_final(
@@ -456,6 +508,8 @@ def link_command(
     from_gfir: str | Path | None = None,
     verify_only: bool = False,
     replace: bool = False,
+    stateful_rewrites: bool = False,
+    optimization_goal: str = "balanced",
     filesystem: _PublicationFileSystem | None = None,
 ) -> _PublicationResult:
     """``pycircuit link``: one closed unit set into one published program.
@@ -466,6 +520,8 @@ def link_command(
 
     if execution not in (None, "timing", "functional"):
         raise _DriverError("execution requires timing or functional")
+    if optimization_goal not in ("balanced", "fmax"):
+        raise _DriverError("optimization goal must be balanced or fmax")
     if from_gfir is not None:
         if (
             units
@@ -476,14 +532,19 @@ def link_command(
         ):
             raise _DriverError("--from-gfir forbids units and rebinding options")
         if verify_only:
-            if output is not None or target is not None or replace:
+            if output is not None or target is not None or replace or stateful_rewrites:
                 raise _DriverError(
                     "--verify-only forbids output and transformation options"
                 )
         elif target != "final" or output is None:
             raise _DriverError("--from-gfir refinement requires --target final and -o")
         return _link_from_gfir(
-            from_gfir, output=output, replace=replace, filesystem=filesystem
+            from_gfir,
+            output=output,
+            replace=replace,
+            stateful_rewrites=stateful_rewrites,
+            optimization_goal=optimization_goal,
+            filesystem=filesystem,
         )
     if verify_only:
         raise _DriverError("--verify-only requires --from-gfir")
@@ -500,5 +561,7 @@ def link_command(
         execution=execution,
         parameters=parameters,
         replace=replace,
+        stateful_rewrites=stateful_rewrites,
+        optimization_goal=optimization_goal,
         filesystem=filesystem,
     )

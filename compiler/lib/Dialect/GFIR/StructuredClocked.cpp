@@ -173,11 +173,21 @@ LogicalResult ClockedAnalyzer::collect() {
   llvm::StringMap<unsigned> ruleIndices;
   for (Operation &op : module.getBody().front()) {
     if (auto var = dyn_cast<VarOp>(op)) {
-      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint"})) ||
+      if (failed(verifyAttributes(var, {"sym_name", "ac.payload_constraint",
+                                        "reset_kind", "init_kind"})) ||
           failed(verifyValueType(hardware, var.getInitial().getType(), var, /*maxTableRank=*/1)) ||
           failed(verifyPayloadConstraint(var, var.getInitial().getType(), hardware)) ||
           failed(verifyInitializer(var.getInitial(), var, budget)))
         return failure();
+      if (var->hasAttr("reset_kind") || var->hasAttr("init_kind")) {
+        auto rk = var->getAttrOfType<StringAttr>("reset_kind");
+        auto ik = var->getAttrOfType<StringAttr>("init_kind");
+        if (!rk || rk.getValue() != "none" || !ik ||
+            ik.getValue() != "unspecified" || var.getResetValue())
+          return var.emitOpError(
+              "GFIR variable storage policy requires reset_kind=\"none\" and "
+              "init_kind=\"unspecified\" without an explicit reset value");
+      }
       if (Value reset = var.getResetValue();
           reset && failed(verifyInitializer(reset, var, budget)))
         return failure();

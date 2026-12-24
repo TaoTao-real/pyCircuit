@@ -27,6 +27,7 @@ add_acir_library(GFIRStructured SOURCES
   CompactStructuredHistoryState.cpp
   ProjectStructuredStateReads.cpp
   RecoverStructuredRowWrite.cpp
+  StatefulRewrites.cpp
   StructuredClocked.cpp
   StructuredProgram.cpp
   LINK_LIBRARIES GFIRDialect ACIRAnalysis MLIRPass
