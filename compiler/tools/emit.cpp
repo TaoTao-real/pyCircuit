@@ -71,6 +71,13 @@ bool operationNeedsFourState(
     return false;
   if (!analysis)
     return true;
+  if (auto tableType = dyn_cast<acir::ac::TableType>(lookup.getInput().getType())) {
+    auto tableSize = analysis->getTableSize(tableType, {}, lookup);
+    auto idxWidth = analysis->getPackedWidth(lookup.getIndex().getType(), {}, lookup);
+    if (succeeded(tableSize) && succeeded(idxWidth) && *idxWidth < 64 &&
+        (uint64_t{1} << *idxWidth) <= *tableSize)
+      return false;
+  }
   auto inRange = acir::ac::isKnownInRangeTableSelection(
       lookup.getInput(), lookup.getIndex(), *analysis, {}, lookup);
   return failed(inRange) || !*inRange;
@@ -93,8 +100,7 @@ bool structuredNeedsFourState(ModuleOp package,
     if (!reached.insert(module).second)
       continue;
     if (definition.hasChecks() ||
-        (definition.clocked && (!definition.clocked->fifos.empty() ||
-                                !definition.clocked->memories.empty())))
+        (definition.clocked && !definition.clocked->memories.empty()))
       return true;
     auto result = module.walk([&](Operation *operation) {
       if (operationNeedsFourState(operation, &analysis))

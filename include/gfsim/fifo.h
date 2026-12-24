@@ -174,12 +174,15 @@ struct fifo_kernel {
     return wire<Bits<1>>::known(Bits<1>{eligibleCount(current) != 0});
   }
 
-  static wire<T> readData(const Current &current) noexcept {
-    if (!current.initialized)
-      return wire<T>::unknown();
+  static const wire<T> &readData(const Current &current) noexcept {
+    if (!current.initialized) {
+      static const wire<T> kUnknown = wire<T>::unknown();
+      return kUnknown;
+    }
     if (eligibleCount(current) != 0)
       return current.storage[current.rd];
-    return zeroHead();
+    static const wire<T> kZero = zeroHead();
+    return kZero;
   }
 
   static wire<Bits<1>> readReady(const Current &current,
@@ -211,11 +214,32 @@ struct fifo_kernel {
     pending.clock = current.clock;
   }
 
+  static void prepareLow(const Current &current, Pending &pending) noexcept {
+    discard(current, pending);
+    pending.clock = false;
+    pending.valid = true;
+  }
+
+  static void syncClockLow(Current &current, Pending &pending) noexcept {
+    current.clock = false;
+    discard(current, pending);
+  }
+
 #if defined(PYC_GFSIM_TWO_STATE) && __has_cpp_attribute(gnu::always_inline)
   [[gnu::always_inline]]
 #endif
   static void work(const Current &current, Inputs inputs, Pending &pending,
                    Outputs) {
+    if constexpr (AvailabilityLatency == 1) {
+      if (!pending.valid && current.initialized && current.count == 0 &&
+          inputs.clk.isFullyKnown() && inputs.clk.value().toBool() &&
+          inputs.rst.isFullyKnown() && !inputs.rst.value().toBool() &&
+          inputs.in_valid.isFullyKnown() && !inputs.in_valid.value().toBool()) {
+        pending.clock = true;
+        pending.valid = true;
+        return;
+      }
+    }
     if constexpr (EmptyHoldEnabled) {
       // An empty queue has no deadlines to age. The next push establishes a
       // deadline relative to the queue's tick. Keep a pending sample so it

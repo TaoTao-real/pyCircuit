@@ -107,6 +107,62 @@ public:
     return Xfer() ? SimStepResult::Running : SimStepResult::Failed;
   }
 
+  // Advance up to maxCycles clock cycles under constant driven boundary inputs,
+  // folding interior cycles via proof-authorized macro-stepping when available
+  // and executing the boundary cycle through the standard Step() pipeline.
+  SimWindowResult StepUpTo(std::uint64_t maxCycles) {
+    if (state_ == SimSystemState::Failed)
+      return {0, SimStepResult::Failed, 0};
+    if (state_ != SimSystemState::Ready)
+      return {0, SimStepResult::InvalidState, 0};
+    if (maxCycles == 0)
+      return {0, SimStepResult::Running, 0};
+    if (roots_.size() != 1 ||
+        (observations_ != nullptr && !observations_->Descriptors().empty())) {
+      const auto status = Step();
+      return {status == SimStepResult::Running ? 1u : 0u, status, 0};
+    }
+
+    SimModule *root = roots_.front();
+    if (!root->HasWork())
+      return {0, SimStepResult::Quiescent, 0};
+
+    const std::uint64_t k =
+        maxCycles <= 1
+            ? std::uint64_t{1}
+            : std::min<std::uint64_t>(
+                  maxCycles, std::max<std::uint64_t>(1, root->MaxMacroStep()));
+    const unsigned phases = std::max(1u, root->PrepareMacroClockPhase(0));
+    const std::uint64_t folded = k - 1;
+    if (folded > 0) {
+      if (folded > (std::numeric_limits<std::uint64_t>::max() - cycle_) / phases) {
+        fail(SimFailurePhase::Evaluate);
+        return {0, SimStepResult::Failed, 0};
+      }
+      root->ApplyMacroStep(folded);
+      cycle_ += folded * phases;
+    }
+    for (unsigned p = 0; p < phases; ++p) {
+      root->PrepareMacroClockPhase(p);
+      const auto status = Step();
+      if (status != SimStepResult::Running)
+        return {static_cast<std::size_t>(folded), status,
+                static_cast<std::size_t>(folded)};
+    }
+    return {static_cast<std::size_t>(k), SimStepResult::Running,
+            static_cast<std::size_t>(folded)};
+  }
+
+  std::uint64_t MaxMacroStep() const noexcept {
+    if (state_ != SimSystemState::Ready || roots_.size() != 1 ||
+        (observations_ != nullptr && !observations_->Descriptors().empty()))
+      return 1;
+    SimModule *root = roots_.front();
+    if (!root->HasWork())
+      return 1;
+    return std::max<std::uint64_t>(1, root->MaxMacroStep());
+  }
+
   // Both callbacks receive the zero-based sample index. Sample observes the
   // successful Step after the whole system has committed it.
   template <class Drive, class Sample>

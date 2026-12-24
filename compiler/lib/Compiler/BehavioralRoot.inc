@@ -679,6 +679,21 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       header << "  pyc_behavior::Level " << *pin << ";\n";
       (StringRef(role) == "clock" ? clock : reset) = *pin;
     }
+    header << "  unsigned PrepareMacroClockPhase(unsigned phase) noexcept override {\n";
+    if (heldLow)
+      header << "    pyc_low.clear();\n";
+    header << "    if constexpr (gfsim::singleEdgeSamples) {\n"
+           << "      this->" << clock << " = pyc_behavior::level(true);\n"
+           << "      return 1u;\n"
+           << "    } else {\n"
+           << "      this->" << clock << " = pyc_behavior::level(phase != 0);\n"
+           << "      return 2u;\n"
+           << "    }\n"
+           << "  }\n";
+    if (!system && !observes && macroStepEligible.test(program.rootIndex)) {
+      header << "  std::uint64_t MaxMacroStep() const noexcept override;\n"
+             << "  void ApplyMacroStep(std::uint64_t cycles) noexcept override;\n";
+    }
   }
 
   std::string knownWork;
@@ -686,7 +701,20 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   if (knownPureEntry && failed(emitKnownPureRoot(header, knownStream, inputs, outputs)))
     return failure();
 
+  const bool postLowOutputReuse =
+      singleEdgeRoot && !definition.hasChecks() && !observes &&
+      !knownPureEntry && !heldLow && !reuseOutputs &&
+      !hasFifoReplay(definition) && companions.empty();
+  const unsigned numDataInputPorts = type.getNumInputs();
+
   header << "private:\n  " << moduleName(program.rootIndex) << " pyc_body;\n";
+  if (postLowOutputReuse) {
+    header << "  bool pyc_low_outputs_valid_ = false;\n"
+           << "  bool pyc_pending_low_sample_ = false;\n"
+           << "  bool pyc_pending_rising_sample_ = false;\n";
+    for (unsigned p = 0; p < numDataInputPorts; ++p)
+      header << "  decltype(" << inputs[p] << ") pyc_prev_in_" << p << ";\n";
+  }
   if (heldLow) {
     header << "  friend class ::pyc_dut;\n"
               "  pyc_behavior::HeldLow pyc_low;\n"
@@ -782,6 +810,26 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
     if (!definition.explicitDomains)
       work << "    const auto pyc_reset = gfsim::interpretReset(" << reset
            << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict") << ");\n";
+    if (postLowOutputReuse) {
+      work << "    const bool pyc_clk_is_low = !gfsim::singleEdgeSamples && "
+           << clock << ".isFullyKnown() && !" << clock << ".value().toBool();\n"
+           << "    const bool pyc_clk_is_high = !gfsim::singleEdgeSamples && "
+           << clock << ".isFullyKnown() && " << clock << ".value().toBool();\n"
+           << "    const bool pyc_rst_is_low = pyc_reset.isFullyKnown() && "
+              "!pyc_reset.value().toBool();\n"
+           << "    const bool pyc_skip_rising_outputs = pyc_low_outputs_valid_ "
+              "&& pyc_clk_is_high && pyc_rst_is_low";
+      for (unsigned p = 0; p < numDataInputPorts; ++p)
+        work << "\n        && pyc_behavior::sameWireValue(this->" << inputs[p]
+             << ", this->pyc_prev_in_" << p << ")";
+      work << ";\n"
+           << "    pyc_pending_low_sample_ = pyc_clk_is_low && pyc_rst_is_low;\n"
+           << "    pyc_pending_rising_sample_ = !pyc_clk_is_low;\n"
+           << "    if (pyc_pending_low_sample_) {\n";
+      for (unsigned p = 0; p < numDataInputPorts; ++p)
+        work << "      this->pyc_prev_in_" << p << " = this->" << inputs[p] << ";\n";
+      work << "    }\n";
+    }
   }
 
   const auto &wide = wholeOutputs[program.rootIndex];
@@ -831,6 +879,8 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
   const bool reuseAll = reuseOutputs && pairedOutputs.all();
   if (reuseAll)
     work << "    if (pyc_reuse_low_outputs) return;\n";
+  if (postLowOutputReuse)
+    work << "    if (pyc_skip_rising_outputs) return;\n";
   for (auto [index, output] : llvm::enumerate(definition.outputs)) {
     const auto wholePort = wide.find(output.port.port);
     if (wholePort != wide.end()) {
@@ -884,6 +934,18 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       target << "void " << scopedName << "::" << hook << "() noexcept {\n";
       if (hasFifoReplay(definition) && !xfer)
         target << "  pyc_clear_window();\n";
+      if (postLowOutputReuse) {
+        if (xfer) {
+          target << "  if (pyc_pending_low_sample_) pyc_low_outputs_valid_ = true;\n"
+                 << "  else if (pyc_pending_rising_sample_) pyc_low_outputs_valid_ = false;\n"
+                 << "  pyc_pending_low_sample_ = false;\n"
+                 << "  pyc_pending_rising_sample_ = false;\n";
+        } else {
+          target << "  pyc_low_outputs_valid_ = false;\n"
+                 << "  pyc_pending_low_sample_ = false;\n"
+                 << "  pyc_pending_rising_sample_ = false;\n";
+        }
+      }
       if (heldLow && xfer) {
         target << "  if (pyc_low.phase != pyc_behavior::HeldLow::Phase::Reuse)\n"
                   "    pyc_body.commit();\n"
@@ -896,6 +958,51 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       if (system)
         target << "  pyc_system_clock." << action << "();\n";
       target << "}\n";
+    }
+    if (!definition.explicitDomains && !system && !observes &&
+        macroStepEligible.test(program.rootIndex)) {
+      auto emitPackRootMacroInputs = [&](raw_ostream &mOut,
+                                         StringRef bailStmt) {
+        for (unsigned p = 0; p < numDataInputPorts; ++p) {
+          mOut << "  const auto &pyc_mp_" << p << " = pyc_behavior::pack(this->"
+               << inputs[p] << ");\n"
+               << "  if (!pyc_mp_" << p << ".isFullyKnown()) " << bailStmt
+               << "\n";
+        }
+        mOut << "  typename " << moduleName(program.rootIndex)
+             << "::MacroInputs pyc_min{};\n";
+        for (unsigned w : definition.preparationInputs) {
+          const auto &wire = definition.wires[w];
+          unsigned arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
+          mOut << "  pyc_min.in_" << w << " = pyc_behavior::MacroVal<"
+               << wire.width << ">::fromBits(pyc_behavior::slice<" << wire.width
+               << ">(pyc_mp_" << arg << ", " << wire.low
+               << ").value(), pyc_behavior::kMacroInfHorizon);\n";
+        }
+      };
+
+      source << "std::uint64_t " << scopedName
+             << "::MaxMacroStep() const noexcept {\n"
+             << "  const auto pyc_rst = gfsim::interpretReset(this->" << reset
+             << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict")
+             << ");\n"
+             << "  if (!pyc_rst.isFullyKnown() || pyc_rst.value().toBool()) "
+                "return 1;\n";
+      emitPackRootMacroInputs(source, "return 1;");
+      source << "  const auto pyc_mres = pyc_body.pyc_eval_macrostep(pyc_min);\n"
+             << "  return std::max<std::uint64_t>(1, pyc_mres.horizon);\n}\n";
+
+      source << "void " << scopedName
+             << "::ApplyMacroStep(std::uint64_t cycles) noexcept {\n"
+             << "  if (cycles == 0) return;\n";
+      if (postLowOutputReuse)
+        source << "  pyc_low_outputs_valid_ = false;\n"
+               << "  pyc_pending_low_sample_ = false;\n"
+               << "  pyc_pending_rising_sample_ = false;\n";
+      if (heldLow)
+        source << "  pyc_low.clear();\n";
+      emitPackRootMacroInputs(source, "return;");
+      source << "  pyc_body.pyc_apply_macrostep(cycles, pyc_min);\n}\n";
     }
   }
 

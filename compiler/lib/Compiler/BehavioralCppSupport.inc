@@ -2,6 +2,7 @@
 // Compiler-owned adapters emitted into the GFIR C++ support header.
 constexpr llvm::StringLiteral behavioralValueSupport = R"cpp(#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <type_traits>
 
 namespace pyc_behavior {
@@ -194,8 +195,26 @@ using Level = wire<Bits<1>>;
 
 template <unsigned W>
 bool sameMasks(const FourState<W> &left, const FourState<W> &right) noexcept {
+#ifdef PYC_GFSIM_TWO_STATE
+  return left.value() == right.value();
+#else
   return left.value() == right.value() && left.knownMask() == right.knownMask() &&
          left.zMask() == right.zMask();
+#endif
+}
+
+template <class T>
+bool sameWireValue(const wire<T> &a, const wire<T> &b) noexcept {
+  return sameMasks(a.packed(), b.packed());
+}
+
+template <class T, std::size_t... Extents>
+bool sameWireValue(const wire<table<T, Extents...>> &a,
+                   const wire<table<T, Extents...>> &b) noexcept {
+  for (std::size_t i = 0; i < a.size; ++i)
+    if (!sameWireValue(a.element(i), b.element(i)))
+      return false;
+  return true;
 }
 
 inline Level level(bool value) noexcept {
@@ -231,18 +250,30 @@ public:
     return Kernel::readReady(current_, recipient);
   }
   Level valid() const noexcept { return Kernel::readValid(current_); }
-  wire<T> data() const noexcept { return Kernel::readData(current_); }
+  const wire<T> &data() const noexcept { return Kernel::readData(current_); }
+  bool isInitializedEmpty() const noexcept {
+    return current_.initialized && current_.count == 0;
+  }
 
   void prepare(const Level &clock, const Level &reset, const Level &offered,
                const wire<T> &value, const Level &recipient) {
     Kernel::work(current_, {clock, reset, offered, value, recipient}, pending_,
                  outputs());
   }
+  void prepareLow() noexcept { Kernel::prepareLow(current_, pending_); }
+  void syncClockLow() noexcept { Kernel::syncClockLow(current_, pending_); }
   void reset() noexcept {
     Kernel::reset(current_, {Level{}, Level{}, Level{}, wire<T>{}, Level{}},
                   pending_);
   }
   void commit() noexcept { Kernel::xfer(current_, pending_, outputs()); }
+  bool commitDirty() noexcept {
+    const bool dirty = pending_.valid &&
+                       ((pending_.reset && (!current_.initialized || current_.count != 0)) ||
+                        pending_.push || pending_.pop || pending_.mature);
+    Kernel::xfer(current_, pending_, outputs());
+    return dirty;
+  }
   void discard() noexcept { Kernel::discard(current_, pending_); }
 
 private:
@@ -281,6 +312,15 @@ public:
   void reset() noexcept {
     Kernel::reset(current_, {Level{}, Level{}, {}, {}, Level{}, Address{},
                              wire<T>{}, Mask{}}, pending_);
+  }
+  void prepareLow() noexcept {
+    Kernel::discard(current_, pending_);
+    pending_.clock = false;
+    pending_.valid = true;
+  }
+  void syncClockLow() noexcept {
+    current_.clock = false;
+    Kernel::discard(current_, pending_);
   }
   void commit() noexcept { Kernel::xfer(current_, pending_, outputs()); }
   void discard() noexcept { Kernel::discard(current_, pending_); }
@@ -351,6 +391,28 @@ public:
     valid_ = true;
   }
 
+  void prepareLow() noexcept {
+    nextClock_ = false;
+    writesState_ = false;
+    valid_ = true;
+  }
+
+  void syncClockLow() noexcept {
+    clock_ = false;
+    nextClock_ = false;
+    writesState_ = false;
+    valid_ = false;
+  }
+
+  void syncClockHigh() noexcept {
+    clock_ = true;
+    nextClock_ = true;
+    writesState_ = false;
+    valid_ = false;
+  }
+
+  bool clockHigh() const noexcept { return clock_; }
+
   void reset() noexcept {
     nextClock_ = false;
     writesState_ = true;
@@ -372,47 +434,6 @@ private:
   bool nextClock_ = false;
   bool writesState_ = false;
   bool valid_ = false;
-};
-
-// A value proposal is read only when the domain commits a sample with writes.
-// Every such sample replaces all of its owner's proposals, including holds.
-template <class T> class State {
-public:
-  const wire<T> &value() const noexcept { return current_; }
-
-  void prepare(const Level &enabled, const std::optional<wire<T>> &candidate) {
-    if (!enabled.isFullyKnown())
-      throw gfsim::FourStateViolation("dffe enable must be known at posedge");
-    if (isOne(enabled))
-      pending_ = candidate;
-    else
-      hold();
-  }
-
-  void hold() noexcept { pending_.reset(); }
-  void reset(const wire<T> &initial) noexcept { pending_ = initial; }
-
-  void commit() noexcept {
-    if (pending_)
-      current_ = *pending_;
-  }
-
-private:
-  wire<T> current_;
-  std::optional<wire<T>> pending_;
-};
-
-template <class Wire> struct BoundState {
-  const Wire &committed;
-  std::optional<Wire> &candidate;
-
-  const Wire &value() const noexcept { return candidate ? *candidate : committed; }
-  void write(const Wire &next) noexcept { candidate = next; }
-  Wire &edit() noexcept {
-    if (!candidate)
-      candidate.emplace(committed);
-    return *candidate;
-  }
 };
 
 template <std::size_t Size, class T>
@@ -479,6 +500,294 @@ void replace(wire<table<T, Size>> &rows, const wire<Bits<IndexWidth>> &index,
   }
 }
 
+// Sparse single-row table proposal: avoids allocating/copying full O(Size)
+// tables in stack TxnFrames and State::pending_ on common single-row updates,
+// while preserving exact multi-row and 4-state unknown-index fallback semantics.
+template <class T, std::size_t Size> struct TableCandidate {
+  using Table = wire<table<T, Size>>;
+  using Row = wire<T>;
+  enum class Kind : std::uint8_t { None = 0, SingleRow = 1, Full = 2 };
+
+  Kind kind = Kind::None;
+  std::size_t row = 0;
+  Row singleValue{};
+  mutable std::unique_ptr<Table> full;
+
+  TableCandidate() noexcept = default;
+  TableCandidate(TableCandidate &&) noexcept = default;
+  TableCandidate &operator=(TableCandidate &&) noexcept = default;
+
+  TableCandidate(const TableCandidate &other) : kind(other.kind), row(other.row) {
+    if (kind == Kind::SingleRow)
+      singleValue = other.singleValue;
+    else if (kind == Kind::Full)
+      full = std::make_unique<Table>(*other.full);
+  }
+
+  TableCandidate &operator=(const TableCandidate &other) {
+    if (this == &other)
+      return *this;
+    kind = other.kind;
+    if (kind == Kind::SingleRow) {
+      row = other.row;
+      singleValue = other.singleValue;
+    } else if (kind == Kind::Full) {
+      if (!full)
+        full = std::make_unique<Table>(*other.full);
+      else
+        *full = *other.full;
+    }
+    return *this;
+  }
+
+  TableCandidate &operator=(const Table &next) noexcept {
+    kind = Kind::Full;
+    if (!full)
+      full = std::make_unique<Table>(next);
+    else
+      *full = next;
+    return *this;
+  }
+
+  explicit operator bool() const noexcept { return kind != Kind::None; }
+  void reset() noexcept { kind = Kind::None; }
+
+  Table &edit(const Table &committed) noexcept {
+    if (kind == Kind::Full)
+      return *full;
+    if (!full)
+      full = std::make_unique<Table>(committed);
+    else
+      *full = committed;
+    if (kind == Kind::SingleRow)
+      full->element(row) = singleValue;
+    kind = Kind::Full;
+    return *full;
+  }
+
+  const Table &read(const Table &committed) const noexcept {
+    if (kind == Kind::None)
+      return committed;
+    if (kind == Kind::Full)
+      return *full;
+    if (!full)
+      full = std::make_unique<Table>(committed);
+    else
+      *full = committed;
+    full->element(row) = singleValue;
+    return *full;
+  }
+
+  template <unsigned IndexWidth>
+  Row lookupRow(const Table &committed,
+                const wire<Bits<IndexWidth>> &index) const noexcept {
+    if (kind == Kind::None)
+      return std::get<0>(lookup(committed, index));
+    if (kind == Kind::Full)
+      return std::get<0>(lookup(*full, index));
+    auto range = Level::fromPacked(inRange<Size>(index));
+    if (!isOne(range))
+      return Row::unknown();
+    const std::size_t idx = index.value().value();
+    return idx == row ? singleValue : committed.element(idx);
+  }
+
+  template <unsigned IndexWidth>
+  void replaceRow(const Table &committed, const wire<Bits<IndexWidth>> &index,
+                  const Row &value) noexcept {
+    if (index.isFullyKnown()) {
+      if (!isOne(Level::fromPacked(inRange<Size>(index))))
+        return;
+      const std::size_t idx = index.value().value();
+      if (kind == Kind::None) {
+        kind = Kind::SingleRow;
+        row = idx;
+        singleValue = value;
+        return;
+      }
+      if (kind == Kind::SingleRow && row == idx) {
+        singleValue = value;
+        return;
+      }
+      edit(committed).element(idx) = value;
+      return;
+    }
+    replace(edit(committed), index, value);
+  }
+};
+
+template <class T> struct StateCandidate {
+  using type = std::optional<wire<T>>;
+};
+template <class T, std::size_t Size> struct StateCandidate<table<T, Size>> {
+  using type = TableCandidate<T, Size>;
+};
+template <class Wire> struct WireCandidate;
+template <class T> struct WireCandidate<wire<T>> {
+  using type = typename StateCandidate<T>::type;
+};
+template <class Wire> using candidate_t = typename WireCandidate<Wire>::type;
+
+template <class Wire>
+const Wire &readCandidate(const std::optional<Wire> &candidate,
+                          const Wire &committed) noexcept {
+  return candidate ? *candidate : committed;
+}
+
+template <class T, std::size_t Size>
+const wire<table<T, Size>> &
+readCandidate(const TableCandidate<T, Size> &candidate,
+              const wire<table<T, Size>> &committed) noexcept {
+  return candidate.read(committed);
+}
+
+template <class Wire>
+Wire &editCandidate(std::optional<Wire> &candidate,
+                    const Wire &committed) noexcept {
+  if (!candidate)
+    candidate.emplace(committed);
+  return *candidate;
+}
+
+template <class T, std::size_t Size>
+wire<table<T, Size>> &
+editCandidate(TableCandidate<T, Size> &candidate,
+              const wire<table<T, Size>> &committed) noexcept {
+  return candidate.edit(committed);
+}
+
+template <class T, std::size_t Size, unsigned IndexWidth>
+void replaceCandidate(TableCandidate<T, Size> &candidate,
+                      const wire<table<T, Size>> &committed,
+                      const wire<Bits<IndexWidth>> &index,
+                      const wire<T> &value) noexcept {
+  candidate.replaceRow(committed, index, value);
+}
+
+template <class T, std::size_t Size, unsigned IndexWidth>
+void replaceCandidate(std::optional<wire<table<T, Size>>> &candidate,
+                      const wire<table<T, Size>> &committed,
+                      const wire<Bits<IndexWidth>> &index,
+                      const wire<T> &value) noexcept {
+  if (!candidate)
+    candidate.emplace(committed);
+  replace(*candidate, index, value);
+}
+
+template <class T, std::size_t Size, unsigned IndexWidth>
+wire<T> lookupCandidate(const TableCandidate<T, Size> &candidate,
+                        const wire<table<T, Size>> &committed,
+                        const wire<Bits<IndexWidth>> &index) noexcept {
+  return candidate.lookupRow(committed, index);
+}
+
+template <class T, std::size_t Size, unsigned IndexWidth>
+wire<T> lookupCandidate(const std::optional<wire<table<T, Size>>> &candidate,
+                        const wire<table<T, Size>> &committed,
+                        const wire<Bits<IndexWidth>> &index) noexcept {
+  return std::get<0>(lookup(candidate ? *candidate : committed, index));
+}
+
+// A value proposal is read only when the domain commits a sample with writes.
+// Every such sample replaces all of its owner's proposals, including holds.
+template <class T> class State {
+public:
+  const wire<T> &value() const noexcept { return current_; }
+
+  void prepare(const Level &enabled, const std::optional<wire<T>> &candidate) {
+    if (!enabled.isFullyKnown())
+      throw gfsim::FourStateViolation("dffe enable must be known at posedge");
+    if (isOne(enabled))
+      pending_ = candidate;
+    else
+      hold();
+  }
+
+  void hold() noexcept { pending_.reset(); }
+  void reset(const wire<T> &initial) noexcept { pending_ = initial; }
+  void setDirect(const wire<T> &next) noexcept {
+    current_ = next;
+    pending_.reset();
+  }
+
+  void commit() noexcept {
+    if (pending_)
+      current_ = *pending_;
+  }
+
+  bool commitDirty() noexcept {
+    if (!pending_)
+      return false;
+    const bool changed = !sameWireValue(current_, *pending_);
+    current_ = *pending_;
+    pending_.reset();
+    return changed;
+  }
+
+private:
+  wire<T> current_;
+  std::optional<wire<T>> pending_;
+};
+
+template <class T, std::size_t Size> class State<table<T, Size>> {
+public:
+  using Table = wire<table<T, Size>>;
+  using Candidate = TableCandidate<T, Size>;
+
+  const Table &value() const noexcept { return current_; }
+
+  void prepare(const Level &enabled, const Candidate &candidate) {
+    if (!enabled.isFullyKnown())
+      throw gfsim::FourStateViolation("dffe enable must be known at posedge");
+    if (isOne(enabled))
+      pending_ = candidate;
+    else
+      hold();
+  }
+
+  void hold() noexcept { pending_.reset(); }
+  void reset(const Table &initial) noexcept { pending_ = initial; }
+
+  void commit() noexcept {
+    if (pending_.kind == Candidate::Kind::SingleRow)
+      current_.element(pending_.row) = pending_.singleValue;
+    else if (pending_.kind == Candidate::Kind::Full)
+      current_ = *pending_.full;
+  }
+
+  bool commitDirty() noexcept {
+    if (pending_.kind == Candidate::Kind::SingleRow) {
+      const bool changed = !sameWireValue(current_.element(pending_.row), pending_.singleValue);
+      current_.element(pending_.row) = pending_.singleValue;
+      pending_.reset();
+      return changed;
+    }
+    if (pending_.kind == Candidate::Kind::Full) {
+      const bool changed = !sameWireValue(current_, *pending_.full);
+      current_ = *pending_.full;
+      pending_.reset();
+      return changed;
+    }
+    return false;
+  }
+
+private:
+  Table current_;
+  Candidate pending_;
+};
+
+template <class Wire> struct BoundState {
+  const Wire &committed;
+  candidate_t<Wire> &candidate;
+
+  const Wire &value() const noexcept { return readCandidate(candidate, committed); }
+  void write(const Wire &next) noexcept { candidate = next; }
+  Wire &edit() noexcept { return editCandidate(candidate, committed); }
+};
+
+template <class Wire>
+BoundState(const Wire &, candidate_t<Wire> &) -> BoundState<Wire>;
+
 template <class T, std::size_t Size>
 wire<table<T, Size>> selectRows(const Level &condition,
                                 const wire<table<T, Size>> &yes,
@@ -536,13 +845,13 @@ template <class Table, unsigned Low, class Whole, class Index> struct BoundRow {
 
   Row value() const noexcept {
     if constexpr (std::is_same_v<Whole, Table>)
-      return std::get<0>(lookup(owner.value(), index));
+      return lookupCandidate(owner.candidate, owner.committed, index);
     else
       return std::get<0>(lookupPacked<Table>(owner.value().packed(), Low, index));
   }
   void write(const Row &next) noexcept {
     if constexpr (std::is_same_v<Whole, Table>)
-      replace(owner.edit(), index, next);
+      replaceCandidate(owner.candidate, owner.committed, index, next);
     else
       replacePackedRows<Table>(owner.edit(), Low, index, next);
   }
@@ -641,6 +950,16 @@ public:
       materialize(); // Preserve committed bits outside the partial edit.
     fields.apply(packedMirror(), *pending_);
     return true;
+  }
+
+  bool commitDirty() noexcept {
+    if (!reset_ && !pending_)
+      return false;
+    if constexpr (Deferred)
+      materialize();
+    const auto before = packedMirror().packed();
+    commit();
+    return !sameMasks(before, packedMirror().packed());
   }
 
   void merge(Candidate &result, const Level &condition, const Candidate &yes,

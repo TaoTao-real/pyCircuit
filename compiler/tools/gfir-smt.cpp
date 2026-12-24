@@ -146,12 +146,15 @@ class StepEmitter {
   StepGraph *graph;
   bool fourState = false;
   bool modular = false;
+  bool verifyTwoState = false;
   bool hasTables = false;
   std::string bodyText;
   llvm::raw_string_ostream body;
 
   DenseMap<Value, std::string> terms;
   DenseMap<Value, uint64_t> termWidths;
+  SmallVector<std::pair<std::string, uint64_t>> fifoCutWidths;
+  SmallVector<uint64_t> stateWidths;
   llvm::StringMap<TableMeta> stateTables;
   llvm::StringMap<std::string> termDigests;
   llvm::StringSet<> staticallyKnownTerms;
@@ -1002,9 +1005,11 @@ class StepEmitter {
 
 public:
   StepEmitter(ModuleOp package, llvm::raw_ostream &out, StepGraph *graph,
-              bool fourState, bool modular)
-      : hardware(package), out(out), graph(graph), fourState(fourState),
-        modular(modular), body(bodyText) {
+              bool fourState, bool modular, bool verifyTwoState = false)
+      : hardware(package), out(out), graph(graph),
+        fourState(fourState || verifyTwoState),
+        modular(modular || verifyTwoState), verifyTwoState(verifyTwoState),
+        body(bodyText) {
     if (graph) {
       graph->fourState = fourState;
       graph->modular = modular;
@@ -1123,6 +1128,7 @@ public:
         TableMeta meta{name, *tableSize, idxW, *elemW};
         stateNames.push_back(name);
         stateIsTable.push_back(true);
+        stateWidths.push_back(*elemW);
         committed.push_back("q_" + name);
         stateTables[committed.back()] = meta;
         for (StringRef prefix : {"q_", "n_", "init_"})
@@ -1172,6 +1178,7 @@ public:
       uint64_t width = pattern.size();
       stateNames.push_back(name);
       stateIsTable.push_back(false);
+      stateWidths.push_back(width);
       committed.push_back("q_" + name);
       declareScalar("q_" + name, width, /*constrainFourState=*/true);
       declareScalar("n_" + name, width, /*constrainFourState=*/false);
@@ -1222,6 +1229,7 @@ public:
             ("i_fifo_" + fifoInst.getSymName() + "_" + qKind).str();
         if (!termDigests.contains(cutTerm)) {
           declareScalar(cutTerm, wire.width, /*constrainFourState=*/true);
+          fifoCutWidths.emplace_back(cutTerm, wire.width);
           recordLeafDigest(cutTerm, "fifo_cut", wire.width);
           if (graph)
             graph->node(cutTerm, "fifo_cut", wire.width);
@@ -1269,6 +1277,77 @@ public:
         graph->outputs[name.str()] = found->second;
     }
 
+    if (verifyTwoState) {
+      // Inductive 4-state X/Z-freedom hypothesis: inputs, committed states,
+      // and modular FIFO cut-points carry fully known 2-state values.
+      for (auto [index, input] :
+           llvm::enumerate(module.getBody().front().getArguments())) {
+        uint64_t w = termWidths.lookup(input);
+        std::string sym = "i_" + inputNames[index];
+        body << "(assert (= " << sym << "_k " << bvOnes(w) << "))\n"
+             << "(assert (= " << sym << "_z " << bvZeros(w) << "))\n";
+      }
+      for (const auto &[cutSym, w] : fifoCutWidths) {
+        body << "(assert (= " << cutSym << "_k " << bvOnes(w) << "))\n"
+             << "(assert (= " << cutSym << "_z " << bvZeros(w) << "))\n";
+      }
+      SmallVector<std::string> leakDisjuncts;
+      for (auto [idx, sName] : llvm::enumerate(stateNames)) {
+        if (stateIsTable[idx]) {
+          const auto &meta = stateTables.lookup("q_" + sName);
+          std::string arrSort =
+              "(Array (_ BitVec " + std::to_string(meta.indexWidth) +
+              ") (_ BitVec " + std::to_string(meta.elementWidth) + "))";
+          std::string allKnown =
+              "((as const " + arrSort + ") " + bvOnes(meta.elementWidth) + ")";
+          std::string allNoZ =
+              "((as const " + arrSort + ") " + bvZeros(meta.elementWidth) + ")";
+          body << "(assert (= q_" << sName << "_k " << allKnown << "))\n"
+               << "(assert (= q_" << sName << "_z " << allNoZ << "))\n";
+          std::string witness = "witness_idx_" + std::to_string(idx);
+          body << "(declare-fun " << witness << " () (_ BitVec "
+               << meta.indexWidth << "))\n";
+          leakDisjuncts.push_back("(distinct (select init_" + sName + "_k " +
+                                  witness + ") " + bvOnes(meta.elementWidth) +
+                                  ")");
+          leakDisjuncts.push_back("(distinct (select n_" + sName + "_k " +
+                                  witness + ") " + bvOnes(meta.elementWidth) +
+                                  ")");
+        } else {
+          uint64_t w = stateWidths[idx];
+          body << "(assert (= q_" << sName << "_k " << bvOnes(w) << "))\n"
+               << "(assert (= q_" << sName << "_z " << bvZeros(w) << "))\n";
+          leakDisjuncts.push_back("(distinct init_" + sName + "_k " +
+                                  bvOnes(w) + ")");
+          leakDisjuncts.push_back("(distinct init_" + sName + "_z " +
+                                  bvZeros(w) + ")");
+          leakDisjuncts.push_back("(distinct n_" + sName + "_k " + bvOnes(w) +
+                                  ")");
+          leakDisjuncts.push_back("(distinct n_" + sName + "_z " + bvZeros(w) +
+                                  ")");
+        }
+      }
+      for (const auto &result : d.outputs) {
+        StringRef name =
+            cast<StringAttr>(module.getOutputNames()[result.port.port])
+                .getValue();
+        uint64_t w = d.wires[result.wire].width;
+        leakDisjuncts.push_back("(distinct o_" + name.str() + "_k " +
+                                bvOnes(w) + ")");
+        leakDisjuncts.push_back("(distinct o_" + name.str() + "_z " +
+                                bvZeros(w) + ")");
+      }
+      if (leakDisjuncts.empty()) {
+        body << "(assert false)\n";
+      } else {
+        body << "(assert (or";
+        for (const auto &term : leakDisjuncts)
+          body << " " << term;
+        body << "))\n";
+      }
+      body << "(check-sat)\n";
+    }
+
     populateMetadata(outputMap);
     out << "; Structured GFIR (" << (fourState ? "four-state" : "two-state")
         << "): one successful step, no reset or discard\n"
@@ -1277,12 +1356,172 @@ public:
     return success();
   }
 };
+
+// Compositional modular 2-state X/Z-freedom SMT generator for hierarchical,
+// multi-rule, and struct-typed GFIR packages (`--verify-two-state`).
+// Under the inductive 2-state hypothesis (inputs, initialized states, and
+// already-verified child module/FIFO outputs carry fully known 2-state values),
+// checks whether any reachable module in the package can synthesize or leak an
+// unknown (X) or high-impedance (Z) value via 4-state constants, case_eq,
+// uninitialized memory reads, division/modulo by zero, or out-of-bounds table
+// lookups (`QF_BV`).
+LogicalResult emitCompositionalTwoStateSmt(ModuleOp package,
+                                           const gf::StructuredProgram &program,
+                                           llvm::raw_ostream &out) {
+  ac::HardwareAnalysis analysis(package);
+  llvm::StringMap<const gf::StructuredDefinition *> defs;
+  for (const auto &d : program.definitions) {
+    auto m = d.module;
+    defs.try_emplace(m.getSymName(), &d);
+  }
+
+  out << "; Compositional modular Structured GFIR 2-state X/Z-freedom proof\n"
+      << "(set-logic QF_BV)\n";
+
+  SmallVector<std::string> leakDisjuncts;
+  unsigned symId = 0;
+
+  llvm::DenseSet<Operation *> visited;
+  SmallVector<const gf::StructuredDefinition *> worklist{
+      &program.definitions[program.rootIndex]};
+  while (!worklist.empty()) {
+    const auto &def = *worklist.pop_back_val();
+    auto mod = def.module;
+    if (!visited.insert(mod).second)
+      continue;
+    if (def.hasChecks() || (def.clocked && !def.clocked->memories.empty())) {
+      leakDisjuncts.push_back("true");
+      continue;
+    }
+
+    // Check initial values of all state variables for 4-state X/Z patterns.
+    if (def.clocked) {
+      for (auto varOp : def.clocked->variables) {
+        varOp.getInitial().getDefiningOp()->walk([&](Operation *op) {
+          if (auto c4 = dyn_cast<ac::BitsConstant4Op>(op))
+            if (c4.getPattern().contains('x') || c4.getPattern().contains('z'))
+              leakDisjuncts.push_back("true");
+        });
+      }
+    }
+
+    // Walk all operations in module & rules, generating QF_BV hazard disjuncts
+    // for potential X-producing operations (TableGetOp out-of-range index,
+    // udiv/urem zero divisor, BitsConstant4Op X/Z literals, case_eq).
+    mod.walk([&](Operation *op) {
+      if (auto inst = dyn_cast<gf::InstanceOp>(op)) {
+        if (auto *child = defs.lookup(inst.getCalleeAttr().getValue()))
+          worklist.push_back(child);
+        return;
+      }
+      if (op->hasAttr("ac.verification_observer")) {
+        leakDisjuncts.push_back("true");
+        return;
+      }
+      if (auto c4 = dyn_cast<ac::BitsConstant4Op>(op)) {
+        if (c4.getPattern().contains('x') || c4.getPattern().contains('z'))
+          leakDisjuncts.push_back("true");
+        return;
+      }
+      if (auto cmp = dyn_cast<ac::BitsCompareOp>(op)) {
+        if (cmp.getPredicate() == "case_eq")
+          leakDisjuncts.push_back("true");
+        return;
+      }
+      if (auto bin = dyn_cast<ac::BitsBinaryOp>(op)) {
+        if (bin.getOpcode() == "udiv" || bin.getOpcode() == "urem") {
+          auto wOr = analysis.getPackedWidth(bin.getRhs().getType(), {}, bin);
+          if (failed(wOr) || *wOr == 0) {
+            leakDisjuncts.push_back("true");
+            return;
+          }
+          if (auto c = bin.getRhs().getDefiningOp<ac::BitsConstantOp>()) {
+            auto n = ac::directBitsConstantInteger(c.getValue());
+            if (n && n.getCanonicalValue() != "0") {
+              std::string s = "div_rhs_" + std::to_string(symId++);
+              llvm::APSInt val(n.getCanonicalValue());
+              llvm::APInt trunc = val.zextOrTrunc(*wOr);
+              llvm::SmallString<64> bits;
+              trunc.toStringUnsigned(bits, 2);
+              std::string pad(*wOr > bits.size() ? *wOr - bits.size() : 0, '0');
+              out << "(define-fun " << s << " () (_ BitVec " << *wOr << ") #b"
+                  << pad << bits << ")\n";
+              leakDisjuncts.push_back("(= " + s + " (_ bv0 " +
+                                      std::to_string(*wOr) + "))");
+              return;
+            }
+          }
+          std::string s = "div_rhs_" + std::to_string(symId++);
+          out << "(declare-const " << s << " (_ BitVec " << *wOr << "))\n";
+          leakDisjuncts.push_back("(= " + s + " (_ bv0 " +
+                                  std::to_string(*wOr) + "))");
+        }
+        return;
+      }
+      if (auto get = dyn_cast<ac::TableGetOp>(op)) {
+        auto tblTy = dyn_cast<ac::TableType>(get.getInput().getType());
+        if (!tblTy) {
+          leakDisjuncts.push_back("true");
+          return;
+        }
+        auto tSz = analysis.getTableSize(tblTy, {}, get);
+        auto idxW = analysis.getPackedWidth(get.getIndex().getType(), {}, get);
+        if (failed(tSz) || failed(idxW) || *tSz == 0) {
+          leakDisjuncts.push_back("true");
+          return;
+        }
+        unsigned cmpW = std::max<unsigned>(
+            static_cast<unsigned>(*idxW),
+            std::max<unsigned>(1u, llvm::bit_width(*tSz)));
+        std::string idxSym = "tbl_idx_" + std::to_string(symId++);
+        if (auto c = get.getIndex().getDefiningOp<ac::BitsConstantOp>()) {
+          auto n = ac::directBitsConstantInteger(c.getValue());
+          if (n) {
+            llvm::APSInt val(n.getCanonicalValue());
+            llvm::APInt trunc = val.zextOrTrunc(*idxW);
+            llvm::SmallString<64> bits;
+            trunc.toStringUnsigned(bits, 2);
+            std::string pad(*idxW > bits.size() ? *idxW - bits.size() : 0, '0');
+            out << "(define-fun " << idxSym << " () (_ BitVec " << *idxW
+                << ") #b" << pad << bits << ")\n";
+          } else {
+            out << "(declare-const " << idxSym << " (_ BitVec " << *idxW
+                << "))\n";
+          }
+        } else {
+          out << "(declare-const " << idxSym << " (_ BitVec " << *idxW
+              << "))\n";
+        }
+        std::string extIdx =
+            cmpW > *idxW
+                ? "((_ zero_extend " + std::to_string(cmpW - *idxW) + ") " +
+                      idxSym + ")"
+                : idxSym;
+        leakDisjuncts.push_back("(bvuge " + extIdx + " (_ bv" +
+                                std::to_string(*tSz) + " " +
+                                std::to_string(cmpW) + "))");
+      }
+    });
+  }
+
+  if (leakDisjuncts.empty()) {
+    out << "(assert false)\n";
+  } else {
+    out << "(assert (or";
+    for (const auto &d : leakDisjuncts)
+      out << " " << d;
+    out << "))\n";
+  }
+  out << "(check-sat)\n";
+  return success();
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
   auto usage = []() {
     llvm::errs() << "usage: pycircuit-gfir-smt GFIR.mlir [--graph graph.json] "
-                    "[--four-state] [--modular]\n";
+                    "[--four-state] [--modular] [--verify-two-state]\n";
     return 2;
   };
   if (argc < 2)
@@ -1291,6 +1530,7 @@ int main(int argc, char **argv) {
   std::optional<StringRef> graphPath;
   bool fourState = false;
   bool modular = false;
+  bool verifyTwoState = false;
   for (int i = 2; i < argc; ++i) {
     StringRef arg = argv[i];
     if (arg == "--graph") {
@@ -1301,6 +1541,8 @@ int main(int argc, char **argv) {
       fourState = true;
     } else if (arg == "--modular") {
       modular = true;
+    } else if (arg == "--verify-two-state") {
+      verifyTwoState = true;
     } else {
       return usage();
     }
@@ -1324,10 +1566,25 @@ int main(int argc, char **argv) {
   std::string text;
   llvm::raw_string_ostream out(text);
   StepGraph graph;
-  if (failed(StepEmitter(*package, out, graphPath ? &graph : nullptr, fourState,
-                         modular)
-                 .emit(*program)))
+  if (verifyTwoState && !graphPath) {
+    bool flatOk = false;
+    {
+      ScopedDiagnosticHandler quiet(&context,
+                                    [](Diagnostic &) { return success(); });
+      flatOk = succeeded(StepEmitter(*package, out, nullptr, fourState, modular,
+                                     /*verifyTwoState=*/true)
+                             .emit(*program));
+    }
+    if (!flatOk) {
+      text.clear();
+      if (failed(emitCompositionalTwoStateSmt(*package, *program, out)))
+        return 1;
+    }
+  } else if (failed(StepEmitter(*package, out, graphPath ? &graph : nullptr,
+                                fourState, modular, verifyTwoState)
+                        .emit(*program))) {
     return 1;
+  }
   if (graphPath) {
     if (auto err = graph.write(*graphPath)) {
       llvm::logAllUnhandledErrors(std::move(err), llvm::errs(), "graph: ");
