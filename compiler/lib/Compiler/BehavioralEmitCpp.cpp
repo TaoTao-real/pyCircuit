@@ -989,6 +989,12 @@ private:
   LogicalResult emitQuiescenceEntryFastPath(raw_ostream &out, unsigned module,
                                             ArrayRef<unsigned> fullNeeded);
   void emitQuiescenceExitCapture(raw_ostream &out, unsigned module);
+  bool verifyStateMacroStepZ3(unsigned modIdx, unsigned stateIdx);
+  void planMacroSteps();
+  void declareMacroStepMembers(raw_ostream &out, unsigned index);
+  LogicalResult emitMacroStepMethods(raw_ostream &out, unsigned index);
+  FailureOr<std::string> macroBitExpression(Operation *op, unsigned bitWidth,
+                                            ArrayRef<std::string> args);
 
   const gfir::StructuredProgram &program;
   bool knownPureEntry;
@@ -1018,6 +1024,13 @@ private:
     SmallVector<unsigned> relevantInputs;
   };
   llvm::DenseMap<unsigned, CombQuiescencePlan> combQuiescentPlans;
+  llvm::BitVector macroStepEligible;
+  SmallVector<llvm::BitVector> macroAffineAuthorized;
+  SmallVector<llvm::BitVector> macroNeededOutputs;
+  SmallVector<llvm::BitVector> macroEvalWires;
+  SmallVector<llvm::BitVector> macroApplyWires;
+  SmallVector<SmallVector<unsigned>> macroAllInputs;
+  std::string macroStepCertificates;
   struct HeldLowPlan {
     SmallVector<unsigned> stablePorts;
     llvm::BitVector outputLeaves;
@@ -1360,6 +1373,7 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
            "  void commit() noexcept;\n";
     declareQuiescenceMembers(out, index);
   }
+  declareMacroStepMembers(out, index);
   if (configuresBatches.test(index))
     out << "  void configure_batches(gfsim::WorkExecutor *executor);\n";
   if (!preparationBatches[index].empty()) {
@@ -1619,6 +1633,8 @@ LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
     if (failed(emitBatchConfiguration(out, index)))
       return failure();
   }
+  if (failed(emitMacroStepMethods(out, index)))
+    return failure();
   if (definition.hasChecks()) {
     out << "void " << moduleName(index) << "::configure_checks(std::string instance) {\n"
            "  pyc_check_instance = std::move(instance);\n";
@@ -2059,6 +2075,8 @@ FailureOr<MemoryPortCalls> memoryPortCalls(const gfir::StructuredClocked &plan,
 
 #include "BehavioralQuiescence.inc"
 
+#include "BehavioralMacroStep.inc"
+
 #include "BehavioralHeldLow.inc"
 
 #include "BehavioralParallel.inc"
@@ -2179,6 +2197,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     fifoWindowPartitions.clear();
   resetZ3QueryStats();
   planNonRisingAndQuiescence();
+  planMacroSteps();
   auto rootModule = program.definitions[program.rootIndex].module;
   dumpZ3QueryStatsIfRequested(rootModule.getSymName());
   if (!fifoWindowPartitions.empty())
@@ -2190,6 +2209,10 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     parts.supportHeader += "#include <gfsim/sampled_clock.h>\n";
   if (usesModelSupport)
     parts.supportHeader += behavioralCppSupport.str();
+  if (macroStepEligible.any()) {
+    parts.supportHeader += behavioralMacroStepSupport.str();
+    parts.supportHeader += macroStepCertificates;
+  }
   if (!nativeTables.empty())
     parts.supportHeader += nativeTableSupport.str();
   if (!recordLayouts.empty())

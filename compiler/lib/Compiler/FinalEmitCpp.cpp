@@ -460,7 +460,9 @@ void appendCppDutHeader(FinalCppSourceParts &parts,
              "      if (OwnsOnly(root_)) root_.pyc_low.phase = pyc_behavior::HeldLow::Phase::Idle;\n"
              "      return true;\n    }\n"
              "    pyc_root &root_;\n";
-    out << "    bool Precheck() noexcept override { return true; }\n";
+    out << "    bool Precheck() noexcept override { return true; }\n"
+        << "    std::uint64_t MaxSystemMacroStep() const noexcept override { "
+           "return ~std::uint64_t{0}; }\n";
   }
   out << "  };\n"
          "  gfsim::WorkExecutor executor_;\n";

@@ -80,31 +80,138 @@ public:
   }
 
   SimStepResult Step() {
+    macroBackoffSkip_ = 0;
+    consecutiveUnitHorizons_ = 0;
+    return stepPhaseInternal();
+  }
+
+  void SetMacroBackoffEnabled(bool enabled) noexcept {
+    macroBackoffEnabled_ = enabled;
+    macroBackoffSkip_ = 0;
+    consecutiveUnitHorizons_ = 0;
+  }
+
+  // Advance up to maxCycles clock cycles under constant driven boundary inputs,
+  // folding interior cycles via proof-authorized macro-stepping when available
+  // and executing the boundary cycle through the standard Step() pipeline.
+  SimWindowResult StepUpTo(std::uint64_t maxCycles) {
     if (state_ == SimSystemState::Failed)
-      return SimStepResult::Failed;
+      return {0, SimStepResult::Failed, 0};
     if (state_ != SimSystemState::Ready)
-      return SimStepResult::InvalidState;
+      return {0, SimStepResult::InvalidState, 0};
+    if (maxCycles == 0)
+      return {0, SimStepResult::Running, 0};
 
     bool hasWork = false;
-    for (const SimModule *module : roots_)
+    unsigned declaredPhases = 0;
+    for (const SimModule *module : roots_) {
       hasWork |= module->HasWork();
+      const unsigned mp = module->MacroClockPhases();
+      if (mp != 0) {
+        if (declaredPhases != 0 && declaredPhases != mp) {
+          fail(SimFailurePhase::Evaluate);
+          return {0, SimStepResult::InvalidState, 0};
+        }
+        declaredPhases = mp;
+      }
+    }
     if (!hasWork)
-      return SimStepResult::Quiescent;
+      return {0, SimStepResult::Quiescent, 0};
 
-    // Time belongs to the system and observation records, not module Work.
-    if (cycle_ == std::numeric_limits<std::uint64_t>::max()) {
-      fail(SimFailurePhase::Evaluate);
-      return SimStepResult::Failed;
+    const bool hasObservations =
+        observations_ != nullptr && !observations_->Descriptors().empty();
+    const std::uint64_t sysLimit =
+        std::max<std::uint64_t>(1, MaxSystemMacroStep());
+    const bool canFold = roots_.size() == 1 && !hasObservations &&
+                         sysLimit > 1 && roots_.front()->CanXfer();
+
+    std::uint64_t k = 1;
+    if (canFold && maxCycles > 1) {
+      if (macroBackoffEnabled_ && macroBackoffSkip_ > 0) {
+        --macroBackoffSkip_;
+      } else {
+        SimModule *root = roots_.front();
+        const std::uint64_t rawH = std::max<std::uint64_t>(1, root->MaxMacroStep());
+        k = std::min({maxCycles, sysLimit, rawH});
+        if (macroBackoffEnabled_) {
+          if (rawH <= 1) {
+            ++consecutiveUnitHorizons_;
+            if (consecutiveUnitHorizons_ >= 4) {
+              const unsigned shift =
+                  consecutiveUnitHorizons_ >= 7 ? 3u : (consecutiveUnitHorizons_ - 4u);
+              macroBackoffSkip_ = 1u << shift; // 1, 2, 4, max 8 cycles
+            }
+          } else {
+            consecutiveUnitHorizons_ = 0;
+            macroBackoffSkip_ = 0;
+          }
+        }
+      }
     }
 
-    try {
-      Work();
-    } catch (...) {
-      failureInfo_ = DescribeFailure(SimFailurePhase::Evaluate);
-      state_ = SimSystemState::Failed;
+    std::uint64_t folded = k - 1;
+    if (folded > 0) {
+      SimModule *root = roots_.front();
+      const unsigned foldPhases =
+          declaredPhases != 0 ? declaredPhases
+                              : std::max(1u, root->PrepareMacroClockPhase(0));
+      if (folded >
+          (std::numeric_limits<std::uint64_t>::max() - cycle_) / foldPhases) {
+        fail(SimFailurePhase::Evaluate);
+        return {0, SimStepResult::Failed, 0};
+      }
+      if (root->TryApplyMacroStep(folded)) {
+        cycle_ += folded * foldPhases;
+      } else {
+        k = 1;
+        folded = 0;
+      }
     }
 
-    return Xfer() ? SimStepResult::Running : SimStepResult::Failed;
+    // Execute one complete clock cycle across all roots (even when k == 1 due
+    // to observations, multi-root composition, or system Precheck limits).
+    unsigned phases = 0;
+    for (SimModule *module : roots_) {
+      const unsigned rp = std::max(1u, module->PrepareMacroClockPhase(0));
+      if (phases != 0 && phases != rp) {
+        fail(SimFailurePhase::Evaluate);
+        return {static_cast<std::size_t>(folded), SimStepResult::InvalidState,
+                static_cast<std::size_t>(folded)};
+      }
+      phases = rp;
+    }
+    if (phases == 0)
+      phases = 1;
+
+    const auto status0 = stepPhaseInternal();
+    if (status0 != SimStepResult::Running)
+      return {static_cast<std::size_t>(folded), status0,
+              static_cast<std::size_t>(folded)};
+
+    for (unsigned p = 1; p < phases; ++p) {
+      for (SimModule *module : roots_)
+        module->PrepareMacroClockPhase(p);
+      const auto statusP = stepPhaseInternal();
+      if (statusP != SimStepResult::Running)
+        return {static_cast<std::size_t>(folded), statusP,
+                static_cast<std::size_t>(folded)};
+    }
+    return {static_cast<std::size_t>(k), SimStepResult::Running,
+            static_cast<std::size_t>(folded)};
+  }
+
+  std::uint64_t MaxMacroStep() const noexcept {
+    if (state_ != SimSystemState::Ready || roots_.size() != 1 ||
+        (observations_ != nullptr && !observations_->Descriptors().empty()))
+      return 1;
+    const std::uint64_t sysLimit =
+        std::max<std::uint64_t>(1, MaxSystemMacroStep());
+    if (sysLimit <= 1)
+      return 1;
+    SimModule *root = roots_.front();
+    if (!root->HasWork() || !root->CanXfer())
+      return 1;
+    return std::min(sysLimit, std::max<std::uint64_t>(1, root->MaxMacroStep()));
   }
 
   // Both callbacks receive the zero-based sample index. Sample observes the
@@ -139,6 +246,8 @@ public:
     if (observations_)
       observations_->Reset();
     cycle_ = 0;
+    macroBackoffSkip_ = 0;
+    consecutiveUnitHorizons_ = 0;
     failureInfo_ = {};
     state_ = SimSystemState::Ready;
   }
@@ -155,6 +264,10 @@ public:
 protected:
   virtual bool FinalizeBuild() noexcept { return true; }
   virtual bool Precheck() noexcept = 0;
+  // Systems default to single-cycle commit granularity so custom Precheck()
+  // hooks cannot be bypassed across interior folded cycles unless a generated
+  // check-free system explicitly authorizes multi-cycle windows.
+  virtual std::uint64_t MaxSystemMacroStep() const noexcept { return 1; }
   virtual SimFailureInfo DescribeFailure(SimFailurePhase phase) const noexcept {
     switch (phase) {
     case SimFailurePhase::Build:
@@ -174,6 +287,34 @@ protected:
   }
 
 private:
+  SimStepResult stepPhaseInternal() {
+    if (state_ == SimSystemState::Failed)
+      return SimStepResult::Failed;
+    if (state_ != SimSystemState::Ready)
+      return SimStepResult::InvalidState;
+
+    bool hasWork = false;
+    for (const SimModule *module : roots_)
+      hasWork |= module->HasWork();
+    if (!hasWork)
+      return SimStepResult::Quiescent;
+
+    // Time belongs to the system and observation records, not module Work.
+    if (cycle_ == std::numeric_limits<std::uint64_t>::max()) {
+      fail(SimFailurePhase::Evaluate);
+      return SimStepResult::Failed;
+    }
+
+    try {
+      Work();
+    } catch (...) {
+      failureInfo_ = DescribeFailure(SimFailurePhase::Evaluate);
+      state_ = SimSystemState::Failed;
+    }
+
+    return Xfer() ? SimStepResult::Running : SimStepResult::Failed;
+  }
+
   void Work() {
     for (SimModule *module : roots_)
       module->Work();
@@ -222,6 +363,9 @@ private:
   SimSystemState state_ = SimSystemState::PreBuild;
   std::uint64_t cycle_ = 0;
   bool buildCompleted_ = false;
+  bool macroBackoffEnabled_ = true;
+  unsigned macroBackoffSkip_ = 0;
+  unsigned consecutiveUnitHorizons_ = 0;
   SimFailureInfo failureInfo_;
 };
 
