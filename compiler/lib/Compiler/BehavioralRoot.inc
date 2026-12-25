@@ -679,6 +679,25 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       header << "  pyc_behavior::Level " << *pin << ";\n";
       (StringRef(role) == "clock" ? clock : reset) = *pin;
     }
+    header << "  unsigned MacroClockPhases() const noexcept override {\n"
+           << "    return gfsim::singleEdgeSamples ? 1u : 2u;\n"
+           << "  }\n"
+           << "  unsigned PrepareMacroClockPhase(unsigned phase) noexcept override {\n";
+    if (heldLow)
+      header << "    pyc_low.clear();\n";
+    header << "    if constexpr (gfsim::singleEdgeSamples) {\n"
+           << "      this->" << clock << " = pyc_behavior::level(true);\n"
+           << "      return 1u;\n"
+           << "    } else {\n"
+           << "      this->" << clock << " = pyc_behavior::level(phase != 0);\n"
+           << "      return 2u;\n"
+           << "    }\n"
+           << "  }\n";
+    if (!system && !observes && macroStepEligible.test(program.rootIndex)) {
+      header << "  std::uint64_t MaxMacroStep() const noexcept override;\n"
+             << "  bool TryApplyMacroStep(std::uint64_t cycles) noexcept override;\n"
+             << "  void ApplyMacroStep(std::uint64_t cycles) noexcept override;\n";
+    }
   }
 
   std::string knownWork;
@@ -943,6 +962,57 @@ LogicalResult BehavioralEmitter::emitRoot(FinalCppSourceGroup &group, bool inlin
       if (system)
         target << "  pyc_system_clock." << action << "();\n";
       target << "}\n";
+    }
+    if (!definition.explicitDomains && !system && !observes &&
+        macroStepEligible.test(program.rootIndex)) {
+      auto emitPackRootMacroInputs = [&](raw_ostream &mOut,
+                                         StringRef bailStmt) {
+        for (unsigned p = 0; p < numDataInputPorts; ++p) {
+          mOut << "  const auto &pyc_mp_" << p << " = pyc_behavior::pack(this->"
+               << inputs[p] << ");\n"
+               << "  if (!pyc_mp_" << p << ".isFullyKnown()) " << bailStmt
+               << "\n";
+        }
+        mOut << "  typename " << moduleName(program.rootIndex)
+             << "::MacroInputs pyc_min{};\n";
+        for (unsigned w : macroAllInputs[program.rootIndex]) {
+          const auto &wire = definition.wires[w];
+          unsigned arg = cast<BlockArgument>(wire.endpoint.value).getArgNumber();
+          mOut << "  pyc_min.in_" << w << " = pyc_behavior::MacroVal<"
+               << wire.width << ">::fromBits(pyc_behavior::slice<" << wire.width
+               << ">(pyc_mp_" << arg << ", " << wire.low
+               << ").value(), pyc_behavior::kMacroInfHorizon);\n";
+        }
+      };
+
+      source << "std::uint64_t " << scopedName
+             << "::MaxMacroStep() const noexcept {\n"
+             << "  const auto pyc_rst = gfsim::interpretReset(this->" << reset
+             << ", gfsim::ResetSemantics::" << (resetIfOne ? "IfOne" : "Strict")
+             << ");\n"
+             << "  if (!pyc_rst.isFullyKnown() || pyc_rst.value().toBool()) "
+                "return 1;\n";
+      emitPackRootMacroInputs(source, "return 1;");
+      source << "  const auto pyc_mres = pyc_body.pyc_eval_macrostep(pyc_min);\n"
+             << "  return std::max<std::uint64_t>(1, pyc_mres.horizon);\n}\n";
+
+      source << "bool " << scopedName
+             << "::TryApplyMacroStep(std::uint64_t cycles) noexcept {\n"
+             << "  if (cycles == 0) return true;\n";
+      emitPackRootMacroInputs(source, "return false;");
+      source << "  if (!pyc_body.pyc_stage_macrostep(cycles, pyc_min)) return false;\n"
+             << "  pyc_body.pyc_commit_macrostep();\n";
+      if (postLowOutputReuse)
+        source << "  pyc_low_outputs_valid_ = false;\n"
+               << "  pyc_pending_low_sample_ = false;\n"
+               << "  pyc_pending_rising_sample_ = false;\n";
+      if (heldLow)
+        source << "  pyc_low.clear();\n";
+      source << "  return true;\n}\n";
+
+      source << "void " << scopedName
+             << "::ApplyMacroStep(std::uint64_t cycles) noexcept {\n"
+             << "  (void)TryApplyMacroStep(cycles);\n}\n";
     }
   }
 
