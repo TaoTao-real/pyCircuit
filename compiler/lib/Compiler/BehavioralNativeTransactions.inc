@@ -150,8 +150,8 @@ FailureOr<bool> BehavioralEmitter::emitNativeTransaction(
   for (unsigned state : rule.states) {
     auto name = "pyc_native_source_" + std::to_string(state);
     auto original = stateName(state);
-    native << "    const auto &" << name << " = txn." << original
-           << " ? *txn." << original << " : " << original << ".value();\n";
+    native << "    const auto &" << name << " = pyc_behavior::readCandidate(txn."
+           << original << ", " << original << ".value());\n";
     sources.emplace_back(stateType(state), name);
   }
   native << "    bool pyc_native_known = true;\n";

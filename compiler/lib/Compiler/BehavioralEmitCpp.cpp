@@ -9,17 +9,24 @@
 #include "llvm/ADT/STLFunctionalExtras.h"
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringSwitch.h"
+#include "llvm/Support/FileSystem.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/MathExtras.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/Path.h"
+#include "llvm/Support/Program.h"
+#include "llvm/Support/SHA256.h"
 #include "llvm/Support/raw_ostream.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 #include <algorithm>
 #include <bit>
+#include <chrono>
 #include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
 #include <memory>
+#include <unordered_map>
 
 using namespace mlir;
 
@@ -962,7 +969,26 @@ private:
   LogicalResult prepareMemory(raw_ostream &out, const gfir::StructuredDefinition &definition,
                               const gfir::StructuredMemory &memory, StringRef clock);
   LogicalResult emitLifecycle(raw_ostream &out, const gfir::StructuredDefinition &definition,
-                              StringRef name, bool memoized, raw_ostream *header);
+                              StringRef name, bool memoized, raw_ostream *header,
+                              unsigned moduleIndex);
+  bool canInlineOutputGetter(unsigned index, unsigned result) const;
+  bool isTwoStateQfBvBitOp(Operation *op) const;
+  SmallVector<unsigned> sortedValueLeaves(const gfir::StructuredDefinition &def,
+                                          Value v) const;
+  FailureOr<std::string> smtBitExpression(Operation *op, unsigned bitWidth,
+                                          ArrayRef<std::string> args);
+  FailureOr<std::string> smtStructOrBitOp(Operation &op,
+                                          ArrayRef<std::string> args);
+  std::optional<llvm::APInt> evaluateConstantValue(Value val);
+  bool tryPlanCombQuiescence(
+      unsigned modIdx, const SmallVector<llvm::BitVector> &zeroAtResetInputs);
+  void planNonRisingAndQuiescence();
+  void declareQuiescenceMembers(raw_ostream &out, unsigned index);
+  void declareQuiescencePrivateFields(raw_ostream &out, unsigned index);
+  LogicalResult emitQuiescenceMethods(raw_ostream &out, unsigned index);
+  LogicalResult emitQuiescenceEntryFastPath(raw_ostream &out, unsigned module,
+                                            ArrayRef<unsigned> fullNeeded);
+  void emitQuiescenceExitCapture(raw_ostream &out, unsigned module);
 
   const gfir::StructuredProgram &program;
   bool knownPureEntry;
@@ -976,9 +1002,22 @@ private:
   unsigned nextLoop = 0;
   SmallVector<SmallVector<OutputGroup>> outputGroups;
   SmallVector<llvm::BitVector> usedOutputs;
+  SmallVector<std::string> inlinedOutputs;
   SmallVector<llvm::BitVector> pureWires;
   llvm::DenseMap<Operation *, llvm::BitVector> stablePreparations;
   llvm::BitVector rootSampleOutputs;
+  bool singleEdgeRootEligible = false;
+  llvm::BitVector canSyncClockLow;
+  llvm::BitVector nonRisingElidable;
+  llvm::BitVector dirtyTrackable;
+  llvm::BitVector statefulQuiescent;
+  struct CombQuiescencePlan {
+    bool exactMemo = false;
+    bool hasIdleDontCare = false;
+    SmallVector<unsigned> zeroGuardInputs;
+    SmallVector<unsigned> relevantInputs;
+  };
+  llvm::DenseMap<unsigned, CombQuiescencePlan> combQuiescentPlans;
   struct HeldLowPlan {
     SmallVector<unsigned> stablePorts;
     llvm::BitVector outputLeaves;
@@ -1319,6 +1358,7 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     preparationSignature(out, definition, tableWireTypes, wholeInput(definition));
     out << ";\n  void reset() noexcept;\n  void discard() noexcept;\n"
            "  void commit() noexcept;\n";
+    declareQuiescenceMembers(out, index);
   }
   if (configuresBatches.test(index))
     out << "  void configure_batches(gfsim::WorkExecutor *executor);\n";
@@ -1409,6 +1449,7 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
   }
   if (isClocked(definition)) {
     out << "private:\n";
+    declareQuiescencePrivateFields(out, index);
     if (stablePreparations.contains(definition.module))
       out << "  bool pyc_reuse_prepared = false, pyc_pending_low = false;\n";
     if (memoizedRules.test(index)) {
@@ -1470,13 +1511,54 @@ LogicalResult BehavioralEmitter::declareModule(raw_ostream &out, unsigned index)
     }
   }
   out << "};\n";
+  if (index < inlinedOutputs.size() && !inlinedOutputs[index].empty())
+    out << inlinedOutputs[index];
   return success();
 }
 
-LogicalResult BehavioralEmitter::emitOutput(raw_ostream &out, unsigned index,
+bool BehavioralEmitter::canInlineOutputGetter(unsigned index,
+                                              unsigned result) const {
+  if (snapshotFields[index].contains(result))
+    return false;
+  const auto &definition = program.definitions[index];
+  const auto &output = definition.outputs[result];
+  if (!isClocked(definition) && !definition.wireAvailability.empty() &&
+      !definition.wireAvailability[output.wire].empty())
+    return false;
+  if (wholeOutputs[index].contains(output.port.port) ||
+      output.requiresPreparation)
+    return true;
+  if (!definition.wireAvailability.empty() &&
+      !definition.wireAvailability[output.wire].empty())
+    return false;
+  const auto closure = wireClosure(definition, {output.wire});
+  if (closure.count() > 4)
+    return false;
+  for (unsigned w : closure.set_bits()) {
+    const auto &wire = definition.wires[w];
+    if (wire.ruleResult || wire.memory)
+      return false;
+    if (wire.fifoQuery && wire.fifoQuery->second == gfir::StructuredFifoQuery::Ready &&
+        definition.clocked->fifos[wire.fifoQuery->first].downstreamPop)
+      return false;
+    auto *op = wire.endpoint.value.getDefiningOp();
+    if (isa_and_nonnull<ac::TableMapOp, ac::TableSplatOp, ac::TableViewOp>(op))
+      return false;
+    if (bitRegionMemos.contains(op))
+      return false;
+  }
+  return true;
+}
+
+LogicalResult BehavioralEmitter::emitOutput(raw_ostream &sourceOut, unsigned index,
                                            unsigned result) {
   if (snapshotFields[index].contains(result))
     return success();
+  const bool inlineHeader = canInlineOutputGetter(index, result);
+  llvm::raw_string_ostream headerOut(inlinedOutputs[index]);
+  raw_ostream &out = inlineHeader ? headerOut : sourceOut;
+  if (inlineHeader)
+    out << "inline ";
   const auto &definition = program.definitions[index];
   const auto &wide = wholeOutputs[index];
   const auto &output = definition.outputs[result];
@@ -1530,7 +1612,9 @@ LogicalResult BehavioralEmitter::emitModule(raw_ostream &out, unsigned index,
       return failure();
     prepare << "}\n";
     if (failed(emitLifecycle(out, definition, moduleName(index),
-                             memoizedRules.test(index), header)))
+                             memoizedRules.test(index), header, index)))
+      return failure();
+    if (failed(emitQuiescenceMethods(out, index)))
       return failure();
     if (failed(emitBatchConfiguration(out, index)))
       return failure();
@@ -1973,6 +2057,8 @@ FailureOr<MemoryPortCalls> memoryPortCalls(const gfir::StructuredClocked &plan,
 
 #include "BehavioralPreparation.inc"
 
+#include "BehavioralQuiescence.inc"
+
 #include "BehavioralHeldLow.inc"
 
 #include "BehavioralParallel.inc"
@@ -2051,6 +2137,7 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
     return failure();
   rootSampleOutputs.resize(program.definitions[program.rootIndex].outputs.size());
   outputGroups.resize(program.definitions.size());
+  inlinedOutputs.resize(program.definitions.size());
   for (const auto &definition : program.definitions)
     usedOutputs.emplace_back(definition.outputs.size());
   groupWorkRemaining.resize(program.definitions.size());
@@ -2090,6 +2177,10 @@ FailureOr<FinalCppSourceParts> BehavioralEmitter::emit() {
                                     fifoWindowPartitions);
   if (!fifoWindowQueries)
     fifoWindowPartitions.clear();
+  resetZ3QueryStats();
+  planNonRisingAndQuiescence();
+  auto rootModule = program.definitions[program.rootIndex].module;
+  dumpZ3QueryStatsIfRequested(rootModule.getSymName());
   if (!fifoWindowPartitions.empty())
     parts.supportHeader += "#include <span>\n#include <vector>\nclass pyc_dut;\n";
   if (observedReplay)

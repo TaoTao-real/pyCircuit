@@ -175,8 +175,8 @@ FailureOr<bool> BehavioralEmitter::emitKnownRuleSuffix(
     if (auto read = reads.find(value); read != reads.end()) {
       auto state = stateName(read->second);
       source = "pyc_known_read_" + std::to_string(ordinal);
-      out << "    const auto &" << source << " = txn." << state
-          << " ? *txn." << state << " : " << state << ".value();\n";
+      out << "    const auto &" << source << " = pyc_behavior::readCandidate(txn."
+          << state << ", " << state << ".value());\n";
     }
     sources.push_back(pack(source));
     known.push_back(sources.back() + ".isFullyKnown()");
@@ -679,7 +679,7 @@ LogicalResult BehavioralEmitter::emitBody(raw_ostream &out, Block &body,
         text = place + ".write(" + args.front() + ")";
     } else if (auto read = dyn_cast<gfir::ReadOp>(op)) {
       auto state = stateName(clocked.stateAccesses.lookup(read));
-      text = "txn." + state + " ? *txn." + state + " : " + state + ".value()";
+      text = "pyc_behavior::readCandidate(txn." + state + ", " + state + ".value())";
       borrow = canBorrowTableRead(read);
     } else if (auto write = dyn_cast<gfir::WriteOp>(op)) {
       unsigned index = clocked.stateAccesses.lookup(write);
@@ -692,27 +692,25 @@ LogicalResult BehavioralEmitter::emitBody(raw_ostream &out, Block &body,
           emitRecordWrite(out, *layout, write, path->second, frame, values);
           continue;
         }
-        out << "    {\n      if (!" << frame << ") " << frame << ".emplace(" << state
-            << ".value());\n";
+        out << "    {\n      auto &pyc_edit = pyc_behavior::editCandidate(" << frame
+            << ", " << state << ".value());\n";
         if (write.getIndex()) {
           auto type = typedWire(path->second.types.back(), write);
           if (failed(type))
             return failure();
-          out << "      pyc_behavior::replacePackedRows<" << *type << ">(*" << frame
-              << ", " << path->second.low << ", "
+          out << "      pyc_behavior::replacePackedRows<" << *type << ">(pyc_edit, "
+              << path->second.low << ", "
               << values.lookup(write.getIndex()) << ", "
               << values.lookup(write.getValue()) << ");\n";
         } else {
-          out << "      " << frame << "->assignSlice(" << path->second.low << ", "
+          out << "      pyc_edit.assignSlice(" << path->second.low << ", "
               << pack(values.lookup(write.getValue())) << ");\n";
         }
         out << "    }\n";
         continue;
       }
       if (write.getIndex()) {
-        out << "    if (!" << frame << ") " << frame << ".emplace(" << state
-            << ".value());\n";
-        text = "pyc_behavior::replace(*" + frame + ", " +
+        text = "pyc_behavior::replaceCandidate(" + frame + ", " + state + ".value(), " +
                values.lookup(write.getIndex()) + ", " + values.lookup(write.getValue()) + ")";
       } else {
         text = frame + " = " + values.lookup(write.getValue());
@@ -953,7 +951,7 @@ LogicalResult BehavioralEmitter::emitBranch(
         return failure();
       auto candidate = [&](StringRef frame) {
         auto slot = frame.str() + '.' + stateName(state);
-        return pack(slot + " ? *" + slot + " : " + stateName(state) + ".value()");
+        return pack("pyc_behavior::readCandidate(" + slot + ", " + stateName(state) + ".value())");
       };
       auto selected = "gfsim::select(" + pack(predicate) + ", " +
                       candidate(thenFrame) + ", " + candidate(elseFrame) + ")";
@@ -1101,7 +1099,7 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
       auto type = typedWire(variable.getInitial().getType(), variable);
       if (failed(type))
         return failure();
-      out << "    std::optional<" << *type << "> " << childCandidateName(slot) << ";\n";
+      out << "    pyc_behavior::candidate_t<" << *type << "> " << childCandidateName(slot) << ";\n";
     }
     for (const auto &capture : rule.guardCaptures)
       out << "    " << (definition.fourStateAvailability ? "pyc_behavior::Level" : "bool")
@@ -1143,7 +1141,7 @@ BehavioralEmitter::declareClocked(raw_ostream &out,
         auto wire = typedWire(variable.getInitial().getType(), variable);
         if (failed(wire))
           return failure();
-        out << "    std::optional<" << *wire << "> " << stateName(state) << ";\n";
+        out << "    pyc_behavior::candidate_t<" << *wire << "> " << stateName(state) << ";\n";
       }
       if (clocked.conditionalWrites.contains(state))
         out << "    pyc_behavior::Level " << intentName(state)

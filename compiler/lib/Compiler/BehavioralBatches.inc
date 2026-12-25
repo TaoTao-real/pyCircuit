@@ -276,6 +276,13 @@ LogicalResult BehavioralEmitter::declareEdgeWork(raw_ostream &out, unsigned modu
   const auto &definition = program.definitions[module];
   out << "  bool pyc_has_edge_work(const pyc_behavior::Level &pyc_clock, "
          "const pyc_behavior::Level &pyc_reset) const noexcept {\n";
+  if (statefulQuiescent.test(module)) {
+    out << "    if (pyc_quiescent_) {\n"
+        << "      const auto pyc_sample = gfsim::evaluateSampledClock("
+           "!pyc_lazy_low_committed_, pyc_clock, pyc_reset);\n"
+        << "      return " << activeSample << ";\n"
+        << "    }\n";
+  }
   SmallVector<std::string> samples;
   if (preparationWork[module].localEdge) {
     out << "    const auto pyc_sample = pyc_domain.evaluate(pyc_clock, pyc_reset);\n";
